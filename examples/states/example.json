@@ -1,0 +1,64 @@
+{
+  "dimensions": {
+    "z": [
+      0.000049999999999999996,
+      "m"
+    ],
+    "y": [
+      0.000049999999999999996,
+      "m"
+    ],
+    "x": [
+      0.000049999999999999996,
+      "m"
+    ]
+  },
+  "position": [
+    1031.411376953125,
+    719.2339477539062,
+    1419.1400146484375
+  ],
+  "crossSectionScale": 3.7548215901758724,
+  "projectionOrientation": [
+    -0.31676265597343445,
+    -0.7544981241226196,
+    0.5711981654167175,
+    0.0642385482788086
+  ],
+  "projectionScale": 1628.6747137240764,
+  "layers": [
+    {
+      "type": "image",
+      "source": {
+        "url": "zarr://http://localhost:8000/mytoken/data.ome.zarr",
+        "subsources": {
+          "default": true
+        },
+        "enableDefaultSubsources": false
+      },
+      "tab": "rendering",
+      "opacity": 1,
+      "crossSectionRenderScale": 0.15749013123685912,
+      "volumeRendering": "max",
+      "volumeRenderingGain": -10,
+      "volumeRenderingDepthSamples": 2222.0060951421683,
+      "name": "volume"
+    }
+  ],
+  "hideCrossSectionBackground3D": true,
+  "selectedLayer": {
+    "visible": true,
+    "layer": "volume"
+  },
+  "layout": "4panel-alt",
+  "statistics": {
+    "size": 233,
+    "visible": true
+  },
+  "settingsPanel": {
+    "visible": true
+  },
+  "layerListPanel": {
+    "visible": true
+  }
+}

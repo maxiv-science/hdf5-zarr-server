@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Container images
+*.sif
+*.tar
+
+# Sidecars (generated, not source)
+sidecars/
+
+# Logs
+logs/
+
+# Editor
+.DS_Store
+.vscode/
+.idea/

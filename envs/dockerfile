@@ -1,0 +1,18 @@
+FROM condaforge/miniforge3:latest
+
+# Copy source so conda env create can pip install it
+COPY hdf5_zarr_serve/ /opt/hdf5-zarr-serve/hdf5_zarr_serve/
+COPY pyproject.toml   /opt/hdf5-zarr-serve/pyproject.toml
+COPY hdf5_zarr_serve/defaults.yaml /opt/hdf5-zarr-serve/hdf5_zarr_serve/defaults.yaml
+
+COPY envs/environment.yaml /opt/envs/hdf5-zarr-serve.yaml
+
+RUN conda env create -f /opt/envs/hdf5-zarr-serve.yaml && \
+    conda clean --all -y
+
+ENV PATH="/opt/conda/envs/hdf5-zarr-serve/bin:$PATH"
+ENV CONDA_DEFAULT_ENV=hdf5-zarr-serve
+
+WORKDIR /data
+EXPOSE 8000
+ENTRYPOINT ["hdf5-zarr-serve"]

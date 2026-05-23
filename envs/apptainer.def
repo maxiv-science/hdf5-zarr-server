@@ -1,0 +1,24 @@
+Bootstrap: docker
+From: condaforge/miniforge3:latest
+
+%files
+    envs/environment.yaml /opt/envs/hdf5-zarr-serve.yaml
+    hdf5_zarr_serve/ /app/hdf5_zarr_serve/
+    pyproject.toml /app/pyproject.toml
+
+%post
+    cd /app
+    conda env create -f /opt/envs/hdf5-zarr-serve.yaml
+    conda clean --all -y
+    /opt/conda/envs/hdf5-zarr-serve/bin/pip install --no-deps -e .
+
+%environment
+    export PATH="/opt/conda/envs/hdf5-zarr-serve/bin:$PATH"
+    export CONDA_DEFAULT_ENV=hdf5-zarr-serve
+
+%runscript
+    exec python -m hdf5_zarr_serve.server "$@"
+
+%labels
+    Author daniel.white@maxiv.lu.se
+    Version 0.1.0

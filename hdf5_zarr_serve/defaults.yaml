@@ -1,0 +1,70 @@
+# hdf5-zarr-serve default configuration
+#
+# Override any value by placing hdf5_zarr_serve.yaml in your working directory,
+# or by passing --config /path/to/config.yaml on the CLI.
+# Only keys you set are overridden; everything else falls back to these defaults.
+#
+# Example minimal override file (~/myproject/hdf5_zarr_serve.yaml):
+#
+#   sidecar:
+#     pixel_size_sources:
+#       - hdf5_path: /entry/instrument/detector/x_pixel_size
+#         unit: m
+
+sidecar:
+  # HDF5 internal paths to search for the main 3-D volume dataset.
+  # Tried in order; the first matching 3-D dataset wins.
+  # If none match, the largest 3-D dataset in the file is used as a fallback.
+  data_paths:
+    - exchange/data
+    - entry/data/data
+    - entry_0000/measurement/data
+    - data
+    - volume
+    - reconstruction
+    - recon
+
+  # Where to look for the isotropic voxel size, in order of preference.
+  #
+  # Each entry has:
+  #   hdf5_path  - path to an HDF5 group, dataset, or "/" for the root
+  #   attribute  - (optional) attribute name on that object;
+  #                if omitted, the scalar value of the dataset itself is read
+  #   unit       - unit stored in the file; converted to metres internally
+  #                supported: m, cm, mm, um (µm), nm
+  #
+  # The first source that resolves to a finite positive number wins.
+  pixel_size_sources:
+    # MAX IV / DanMAX pipeline: scalar dataset written by the reconstruction
+    - hdf5_path: /settings/correction_arguments/phase_retrieval/pixel_size
+      unit: cm
+    # DXChange convention: attribute directly on the volume dataset
+    - hdf5_path: exchange/data
+      attribute: pixel_size
+      unit: um
+    - hdf5_path: exchange/data
+      attribute: voxel_size
+      unit: um
+    # NeXus-style
+    - hdf5_path: entry/instrument/detector/x_pixel_size
+      unit: m
+    # Root-level catch-all attributes
+    - hdf5_path: /
+      attribute: pixel_size
+      unit: m
+    - hdf5_path: /
+      attribute: voxel_size
+      unit: m
+    - hdf5_path: /
+      attribute: dx
+      unit: m
+
+server:
+  default_host: "0.0.0.0"
+  default_port: 8000
+  # Allowed CORS origins.  "*" is appropriate when a reverse proxy enforces auth.
+  # Restrict to specific origins for deployments without a proxy, e.g.:
+  #   cors_origins:
+  #     - "https://viewer.facility.org"
+  cors_origins:
+    - "*"

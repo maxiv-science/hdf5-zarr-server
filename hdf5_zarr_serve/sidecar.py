@@ -177,7 +177,6 @@ def make_sidecar(
     output_path: str,
     pixel_size_m: float,
     data_path: Optional[str] = None,
-    relative_paths: bool = False,
     config: Optional[dict] = None,
 ) -> None:
     """Build a multi-scale Kerchunk Parquet sidecar.
@@ -192,8 +191,6 @@ def make_sidecar(
         Isotropic voxel size in metres.
     data_path:
         HDF5 internal path to the volume dataset.  Auto-detected if None.
-    relative_paths:
-        Store HDF5 paths relative to the sidecar for portability.
     config:
         Pre-loaded config dict.  Loaded from defaults + CWD if None.
     """
@@ -220,7 +217,6 @@ def make_sidecar(
         data_path = find_data_path(levels[0][1], config["sidecar"]["data_paths"])
         print(f"[sidecar] auto-detected data_path: {data_path}")
 
-    sidecar_dir = os.path.dirname(os.path.abspath(output_path))
     combined_refs: dict = {".zgroup": json.dumps({"zarr_format": 2})}
     datasets = []
     pixel_um = pixel_size_m * 1e6
@@ -229,14 +225,6 @@ def make_sidecar(
         print(f"  level {level_idx} (x{factor}): {os.path.basename(h5_path)}")
         refs = _kerchunk_refs(h5_path)
         level_refs = _extract_level_refs(refs, data_path, level_idx)
-
-        if relative_paths:
-            rel = os.path.relpath(h5_path, sidecar_dir)
-            level_refs = {
-                k: ([rel, v[1], v[2]] if isinstance(v, list) and v[0] == h5_path else v)
-                for k, v in level_refs.items()
-            }
-
         combined_refs.update(level_refs)
         scale = pixel_um * factor
         datasets.append(
@@ -264,22 +252,206 @@ def make_sidecar(
         }
     )
 
+    _write_refs_parquet(combined_refs, output_path)
+    print(f"[sidecar] wrote {output_path} ({len(levels)} levels)")
+
+
+# ── Recon / VDS mode ─────────────────────────────────────────────────────────
+# The reconstruction pipeline emits a single VDS entry point (recon.h5) whose
+# datasets (exchange/data, exchange/data_02, …) are virtual, backed by chunked
+# subfiles. kerchunk can't scan a VDS wrapper (it presents chunks=None), so we
+# descend to the physical leaf subfiles and stitch their chunk refs into the
+# global grid. This is the input the reconblazer workflow produces.
+
+_BLOSC_CNAMES = ["blosclz", "lz4", "lz4hc", "snappy", "zlib", "zstd"]
+
+
+def _hdf5_compressor(ds) -> Optional[dict]:
+    """numcodecs-compatible compressor dict from an h5py dataset's filter pipeline."""
+    props = ds.id.get_create_plist()
+    for i in range(props.get_nfilters()):
+        fid, _flags, cd_values, _name = props.get_filter(i)
+        if fid == 32001:  # Blosc
+            clevel = cd_values[4] if len(cd_values) > 4 else 1
+            shuffle = cd_values[5] if len(cd_values) > 5 else 1
+            cname_i = cd_values[6] if len(cd_values) > 6 else 1
+            cname = _BLOSC_CNAMES[cname_i] if cname_i < len(_BLOSC_CNAMES) else "lz4"
+            return {"id": "blosc", "cname": cname, "clevel": int(clevel), "shuffle": int(shuffle), "blocksize": 0}
+        if fid == 1:  # GZIP/DEFLATE
+            level = cd_values[0] if cd_values else 4
+            return {"id": "gzip", "level": int(level)}
+    return None
+
+
+def _downscale_factor_from_key(key: str) -> int:
+    """Factor from a dataset key like 'exchange/data_02' → 2 (0 if none)."""
+    m = re.search(r"_(\d+)$", key)
+    return int(m.group(1)) if m else 0
+
+
+def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
+    """Recurse through (possibly nested) VDS to the physical chunked subfiles.
+
+    Returns [(global_z_start, abs_path, dset_name), …], accumulating each VDS
+    layer's z-start so chunk indices land in the global coordinate space.
+    """
+    with h5py.File(file_path, "r") as hf:
+        ds = hf[ds_key]
+        if ds.chunks is not None:  # physical leaf
+            return [(z_offset, os.path.abspath(file_path), ds_key)]
+        vsmaps = [
+            (int(vs.vspace.get_select_bounds()[0][0]), vs.file_name, vs.dset_name)
+            for vs in ds.virtual_sources()
+        ]
+    base = os.path.dirname(os.path.abspath(file_path))
+    out = []
+    for zs, child, child_dset in vsmaps:
+        child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
+        out.extend(_physical_sources(child_path, child_dset, z_offset + zs))
+    return out
+
+
+def _h5_chunk_refs(fpath: str, dset_name: str) -> dict:
+    """Enumerate a chunked dataset's stored chunks via h5py's B-tree walk.
+
+    {(cz, cy, cx): [abs_path, byte_offset, nbytes]}. Uses chunk_iter (µs/chunk)
+    rather than a full kerchunk translate (ms/chunk). Assumes uncompressed or
+    self-describing chunks (byte offsets/sizes are what the viewer needs).
+    """
+    abspath = os.path.abspath(fpath)
+    refs: dict = {}
+    with h5py.File(fpath, "r") as f:
+        ds = f[dset_name]
+        cz, cy, cx = ds.chunks
+
+        def _cb(info):
+            o = info.chunk_offset
+            refs[(o[0] // cz, o[1] // cy, o[2] // cx)] = [abspath, int(info.byte_offset), int(info.size)]
+
+        ds.id.chunk_iter(_cb)
+    return refs
+
+
+def _scan_vds_level(recon_file: str, ds_key: str, level_idx: int) -> dict:
+    """Stitch one pyramid level's chunk refs from its physical leaf subfiles.
+
+    Handles any VDS nesting depth (full-res scatter subfiles, scattered factor-2
+    slabs, single-file higher factors — N=1 is just one source at z_start=0).
+    """
+    import numpy as np
+
+    with h5py.File(recon_file, "r") as hf:
+        global_shape = list(hf[ds_key].shape)
+
+    sources = sorted(_physical_sources(recon_file, ds_key), key=lambda x: x[0])
+    z0, fpath0, dset0 = sources[0]
+    with h5py.File(fpath0, "r") as hf:
+        ds = hf[dset0]
+        chunk_z, chunk_y, chunk_x = ds.chunks
+        dtype = ds.dtype
+        compressor = _hdf5_compressor(ds)
+
+    zarray = {
+        "zarr_format": 2,
+        "shape": global_shape,
+        "chunks": [chunk_z, chunk_y, chunk_x],
+        "dtype": np.dtype(dtype).str,
+        "compressor": compressor,
+        "fill_value": 0,
+        "order": "C",
+        "filters": None,
+    }
+    out: dict = {f"{level_idx}/.zarray": json.dumps(zarray)}
+    n_refs = 0
+    for z_start, fpath, dset_name in sources:
+        z_chunk_offset = z_start // chunk_z
+        for (cz, cy, cx), ref in _h5_chunk_refs(fpath, dset_name).items():
+            out[f"{level_idx}/{cz + z_chunk_offset}.{cy}.{cx}"] = ref
+            n_refs += 1
+    print(f"[sidecar] level {level_idx}: {len(sources)} subfile(s) shape={global_shape} → {n_refs} refs")
+    return out
+
+
+def make_sidecar_from_recon(
+    output_path: str,
+    recon_file: str,
+    pixel_size_m: float,
+    data_path: str = "exchange/data",
+) -> None:
+    """Build a sidecar from a reconstruction VDS entry point (recon.h5).
+
+    Level 0 is ``data_path``; downscale levels are auto-discovered from sibling
+    virtual datasets named ``<data_path>_NN`` (e.g. exchange/data_02, data_04).
+    """
+    combined_refs: dict = {".zgroup": json.dumps({"zarr_format": 2})}
+    all_datasets: list[tuple[int, int]] = []  # (factor, level_idx)
+
+    group_path = os.path.dirname(data_path)
+    ds_base = os.path.basename(data_path)
+    with h5py.File(recon_file, "r") as hf:
+        group = hf[group_path]
+        downscale_keys = sorted(
+            [
+                f"{group_path}/{k}"
+                for k in group.keys()
+                if k.startswith(ds_base + "_") and group[k].is_virtual
+            ],
+            key=_downscale_factor_from_key,
+        )
+
+    combined_refs.update(_scan_vds_level(recon_file, data_path, level_idx=0))
+    all_datasets.append((1, 0))
+    for level_offset, ds_key in enumerate(downscale_keys):
+        level_idx = 1 + level_offset
+        combined_refs.update(_scan_vds_level(recon_file, ds_key, level_idx))
+        all_datasets.append((_downscale_factor_from_key(ds_key), level_idx))
+
+    pixel_um = pixel_size_m * 1e6
+    combined_refs[".zattrs"] = json.dumps(
+        {
+            "multiscales": [
+                {
+                    "version": "0.4",
+                    "axes": [
+                        {"name": "z", "type": "space", "unit": "micrometer"},
+                        {"name": "y", "type": "space", "unit": "micrometer"},
+                        {"name": "x", "type": "space", "unit": "micrometer"},
+                    ],
+                    "datasets": [
+                        {
+                            "path": str(level_idx),
+                            "coordinateTransformations": [
+                                {"type": "scale", "scale": [pixel_um * factor] * 3},
+                            ],
+                        }
+                        for factor, level_idx in all_datasets
+                    ],
+                }
+            ]
+        }
+    )
+    _write_refs_parquet(combined_refs, output_path)
+
+
+def _write_refs_parquet(refs: dict, output_path: str) -> None:
+    """Write a {zarr_key -> ref} mapping to a .zr.parquet sidecar.
+
+    A ref is either a str (inline metadata like .zgroup/.zattrs/.zarray) or a
+    [path, offset, length] list (a chunk stored in an HDF5 file).
+    """
     rows = []
-    for key, val in combined_refs.items():
-        if isinstance(val, str):
-            rows.append({"key": key, "path": None, "offset": None, "length": None, "raw": val})
-        elif isinstance(val, list):
-            path, offset, length = val[0], val[1], val[2]
-            rows.append({"key": key, "path": path, "offset": int(offset), "length": int(length), "raw": None})
+    for key, val in refs.items():
+        if isinstance(val, list):
+            rows.append({"key": key, "path": val[0], "offset": int(val[1]), "length": int(val[2]), "raw": None})
         else:
             rows.append({"key": key, "path": None, "offset": None, "length": None, "raw": str(val)})
 
     df = pd.DataFrame(rows, columns=["key", "path", "offset", "length", "raw"])
     df["path"] = df["path"].astype("category")
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
     df.to_parquet(output_path, engine="pyarrow", compression="zstd", index=False)
-
     size_mb = os.path.getsize(output_path) / 1024**2
-    print(f"[sidecar] wrote {output_path} ({size_mb:.1f} MB, {len(levels)} levels)")
+    print(f"[sidecar] {output_path} ({size_mb:.1f} MB, {len(rows)} refs)")
 
 
 def main() -> None:
@@ -301,6 +473,13 @@ def main() -> None:
         metavar="H5",
         help="Explicit list of HDF5 files (*_recon.h5 and *_downscale_NN.h5).",
     )
+    mode.add_argument(
+        "--recon_file",
+        metavar="H5",
+        help="Reconstruction VDS entry point (recon.h5): level 0 is --data_path "
+             "and downscale levels are auto-discovered from <data_path>_NN virtual "
+             "datasets. Use this for the reconblazer pipeline's output.",
+    )
 
     p.add_argument("output_path", help="Output sidecar path (.zr.parquet).")
     p.add_argument(
@@ -315,11 +494,6 @@ def main() -> None:
         default=None,
         help="HDF5 internal path to the volume dataset (e.g. exchange/data). "
              "Auto-detected from config list if omitted.",
-    )
-    p.add_argument(
-        "--relative_paths",
-        action="store_true",
-        help="Store HDF5 file paths relative to the sidecar (more portable).",
     )
     p.add_argument(
         "--force",
@@ -342,6 +516,27 @@ def main() -> None:
             f"Sidecar already exists: {args.output_path}\n"
             "Use --force to regenerate."
         )
+
+    # ── Recon/VDS mode ────────────────────────────────────────────────────────
+    if args.recon_file:
+        data_path = args.data_path or "exchange/data"
+        pixel_size = args.pixel_size
+        if pixel_size is None:
+            pixel_size = read_pixel_size(args.recon_file, config["sidecar"]["pixel_size_sources"])
+            if pixel_size is None:
+                p.error(
+                    "Could not read pixel_size from the recon file.\n"
+                    "Pass --pixel_size explicitly, or add the correct source to "
+                    "sidecar.pixel_size_sources in your config file."
+                )
+            print(f"[sidecar] auto-detected pixel_size: {pixel_size:.4e} m")
+        make_sidecar_from_recon(
+            output_path=args.output_path,
+            recon_file=args.recon_file,
+            pixel_size_m=pixel_size,
+            data_path=data_path,
+        )
+        return
 
     if args.scan_dir:
         levels = discover_pyramid(args.scan_dir)
@@ -369,7 +564,6 @@ def main() -> None:
         output_path=args.output_path,
         pixel_size_m=pixel_size,
         data_path=args.data_path,
-        relative_paths=args.relative_paths,
         config=config,
     )
 

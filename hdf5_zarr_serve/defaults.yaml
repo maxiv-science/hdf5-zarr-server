@@ -35,7 +35,6 @@ sidecar:
   #
   # The first source that resolves to a finite positive number wins.
   pixel_size_sources:
-    # MAX IV / DanMAX pipeline: scalar dataset written by the reconstruction
     - hdf5_path: /settings/correction_arguments/phase_retrieval/pixel_size
       unit: cm
     # DXChange convention: attribute directly on the volume dataset

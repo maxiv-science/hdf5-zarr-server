@@ -1,0 +1,5 @@
+{
+  "packageManager": "python",
+  "packageName": "hdf5-zarr-serve",
+  "uninstallInstructions": "Use your Python package manager (pip/conda) to uninstall hdf5-zarr-serve, or `jupyter labextension uninstall hdf5-zarr-volume-explorer`."
+}

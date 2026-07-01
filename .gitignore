@@ -22,10 +22,3 @@ logs/
 
 # dev
 examples/
-
-# Jupyter extension
-labextension/node_modules/
-labextension/hdf5_zarr_serve/
-labextension/.yarn/
-labextension/lib/
-labextension/tsconfig.tsbuildinfo

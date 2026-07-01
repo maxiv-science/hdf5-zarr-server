@@ -1,43 +1,36 @@
 """Serve Kerchunk Parquet sidecars as Zarr-compatible HTTP endpoints.
 
-Two modes
----------
-Single sidecar (existing behaviour):
-    hdf5-zarr-serve scan.zr.parquet --token mytoken
-    → URL: http://localhost:8000/<token>/data.ome.zarr
+The server holds no fixed source. Sidecars are registered at runtime by absolute
+path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
-Directory of sidecars (persistent service mode):
-    hdf5-zarr-serve /data/sidecars/ --token mytoken
-    → URL: http://localhost:8000/<token>/scan-0470/data.ome.zarr
-    → URL: http://localhost:8000/<token>/scan-0471/data.ome.zarr
+    POST /open  {"path": "/abs/path/scan.zr.parquet"}
+      → {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
 
-In directory mode each sidecar is loaded lazily on first request and cached.
-New sidecars dropped into the directory are picked up automatically.
+    GET  /<token>/<handle>/data.ome.zarr/…   -> zarr v2 chunks/metadata
+
 
 Deployment
 ----------
-The server is authentication-agnostic — it handles data, a reverse proxy
-handles HTTPS and auth:
+Authentication-agnostic — serves bytes, upstream layer handles HTTPS + auth:
 
-    user → nginx (HTTPS + auth) → hdf5-zarr-serve (bytes only)
+    user -> auth layer (HTTPS + auth) -> hdf5-zarr-serve (bytes only)
 
-See deploy/ for nginx, Docker Compose, and KubePie examples.
+hosted inside JupyterHub via jupyter-server-proxy;
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
+import hashlib
 import json as _json
 import os
 import threading
 import traceback
-from urllib.parse import quote as _url_quote
 
 import fsspec
 import pandas as pd
 import uvicorn
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -46,7 +39,7 @@ from .config import load_config
 
 # ── Parquet mapper ─────────────────────────────────────────────────────────────
 
-def _load_mapper(parquet_path: str, target_protocol: str, remap: tuple[str, str] | None):
+def _load_mapper(parquet_path: str, target_protocol: str):
     """Build a dict-like mapper from a Parquet Kerchunk sidecar."""
     df = pd.read_parquet(parquet_path, engine="pyarrow")
     sidecar_dir = os.path.dirname(os.path.abspath(parquet_path))
@@ -59,10 +52,6 @@ def _load_mapper(parquet_path: str, target_protocol: str, remap: tuple[str, str]
                 new_cats.append(p)
                 continue
             resolved = p if os.path.isabs(p) else os.path.normpath(os.path.join(sidecar_dir, p))
-            if remap:
-                old, new = remap
-                if resolved.startswith(old):
-                    resolved = new + resolved[len(old):]
             new_cats.append(resolved)
         if hasattr(df["path"], "cat"):
             mapping = dict(zip(df["path"].cat.categories, new_cats))
@@ -126,75 +115,44 @@ def _log_mapper(mapper, parquet_path: str, target_protocol: str) -> None:
 # ── App factory ────────────────────────────────────────────────────────────────
 
 def create_app(
-    source: str,
     target_protocol: str = "file",
     token: str = "",
-    remap: str = "",
     cors_origins: list[str] | None = None,
 ) -> FastAPI:
     """Build the FastAPI app.
 
-    Parameters
-    ----------
-    source:
-        Path to a single ``.zr.parquet`` sidecar file, or a directory
-        containing multiple sidecar files.  In directory mode each sidecar is
-        loaded lazily and cached; the scan name is the parquet filename stem.
-    cors_origins:
-        Allowed CORS origins.  ``["*"]`` (default) permits any origin.
+    Sidecars are registered at runtime via ``POST /open`` (by absolute path) and
+    addressed thereafter by the opaque handle it returns. ``cors_origins`` of
+    ``["*"]`` (default) permits any origin.
     """
     if cors_origins is None:
         cors_origins = ["*"]
 
-    remap_pair: tuple[str, str] | None = None
-    if remap:
-        if ":" not in remap:
-            raise ValueError("--remap must be OLD:NEW")
-        old, new = remap.split(":", 1)
-        remap_pair = (old, new)
-        print(f"[server] path remap: {old!r} -> {new!r}", flush=True)
+    # Registry: handle → mapper (and handle → source path, for diagnostics).
+    _registry: dict[str, object] = {}
+    _registry_paths: dict[str, str] = {}
+    _registry_lock = threading.Lock()
 
-    # ── Determine mode ────────────────────────────────────────────────────────
-    source = os.path.abspath(source)
-    directory_mode = os.path.isdir(source)
+    def register_sidecar(parquet_path: str) -> str:
+        """Load (if needed) and register a sidecar by absolute path; return its handle."""
+        abspath = os.path.abspath(os.path.expanduser(parquet_path))
+        if not os.path.isfile(abspath):
+            raise FileNotFoundError(abspath)
+        handle = hashlib.sha256(abspath.encode()).hexdigest()[:16]
+        with _registry_lock:
+            if handle not in _registry:
+                mapper = _load_mapper(abspath, target_protocol)
+                _log_mapper(mapper, abspath, target_protocol)
+                _registry[handle] = mapper
+                _registry_paths[handle] = abspath
+        return handle
 
-    if directory_mode:
-        sidecar_dir = source
-        # Cache: scan_name → ParquetMapper
-        _cache: dict[str, object] = {}
-        _cache_lock = threading.Lock()
+    def get_mapper(handle: str):
+        with _registry_lock:
+            return _registry.get(handle)
 
-        available = sorted(
-            os.path.basename(p).replace(".zr.parquet", "")
-            for p in glob.glob(os.path.join(sidecar_dir, "*.zr.parquet"))
-        )
-        print(f"[server] directory mode: {sidecar_dir}", flush=True)
-        print(f"[server] sidecars available: {available or '(none yet)'}", flush=True)
+    print("[server] sidecars are registered at runtime via POST /open", flush=True)
 
-        def get_mapper(scan_name: str):
-            with _cache_lock:
-                if scan_name not in _cache:
-                    parquet_path = os.path.join(sidecar_dir, f"{scan_name}.zr.parquet")
-                    if not os.path.isfile(parquet_path):
-                        return None
-                    print(f"[server] loading {scan_name} ...", flush=True)
-                    mapper = _load_mapper(parquet_path, target_protocol, remap_pair)
-                    _log_mapper(mapper, parquet_path, target_protocol)
-                    _cache[scan_name] = mapper
-                return _cache[scan_name]
-
-    else:
-        # Single-sidecar mode
-        if not source.endswith(".parquet"):
-            raise ValueError(f"Expected a .zr.parquet file or a directory, got: {source}")
-        mapper = _load_mapper(source, target_protocol, remap_pair)
-        _log_mapper(mapper, source, target_protocol)
-        print(f"[server] token={'set' if token else 'none'}  cors={cors_origins}", flush=True)
-
-        def get_mapper(_scan_name: str = ""):  # scan_name unused in single mode
-            return mapper
-
-    # ── FastAPI app ───────────────────────────────────────────────────────────
     app = FastAPI(title="hdf5-zarr-serve", docs_url=None, redoc_url=None)
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
     app.add_middleware(
@@ -209,19 +167,39 @@ def create_app(
         """Liveness probe — no auth required."""
         return {"status": "ok"}
 
-    if directory_mode:
-        @app.get("/scans")
-        def list_scans() -> dict:
-            """List available scan names (sidecars present in the directory)."""
-            names = sorted(
-                os.path.basename(p).replace(".zr.parquet", "")
-                for p in glob.glob(os.path.join(sidecar_dir, "*.zr.parquet"))
-            )
-            return {"scans": names}
+    @app.post("/open")
+    async def open_sidecar(request: Request) -> dict:
+        """Register a sidecar by absolute path; return an opaque handle + zarr URL.
+
+        Body: {"path": "/abs/path/scan.zr.parquet"}. The server reads any file the
+        invoking user can read (it runs as that user). Used by the viewer / the
+        JupyterLab right-click action.
+
+        No token is required to call /open: it's reachable only through the
+        authenticated Jupyter proxy, and the returned ``scan_url`` already embeds
+        the token, so the caller learns it transitively (the data routes still
+        enforce it). This lets a browser extension open a sidecar without knowing
+        the per-session token in advance.
+        """
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        path = (payload or {}).get("path", "")
+        if not path:
+            raise HTTPException(400, "Missing 'path'.")
+        try:
+            handle = register_sidecar(path)
+        except FileNotFoundError:
+            raise HTTPException(404, f"Sidecar not found: {path}")
+        except Exception as exc:  # malformed parquet, etc.
+            raise HTTPException(400, f"Could not open sidecar: {exc}")
+        tok = f"{token}/" if token else ""
+        return {"handle": handle, "scan_url": f"/{tok}{handle}/data.ome.zarr"}
 
     @app.get("/{full_path:path}")
     def read_chunk(full_path: str) -> Response:
-        if full_path in ("health", "scans"):
+        if full_path in ("health", "open"):
             # belt-and-suspenders — FastAPI should route these before the catch-all
             return Response(status_code=404)
 
@@ -232,16 +210,11 @@ def create_app(
                 return Response(status_code=401)
             full_path = full_path[len(prefix):]
 
-        # ── Scan name (directory mode only) ───────────────────────────────────
-        if directory_mode:
-            parts = full_path.split("/", 1)
-            scan_name = parts[0]
-            remainder = parts[1] if len(parts) > 1 else ""
-        else:
-            scan_name = ""
-            remainder = full_path
+        # ── Handle (first segment) + zarr key ─────────────────────────────────
+        parts = full_path.split("/", 1)
+        handle = parts[0]
+        remainder = parts[1] if len(parts) > 1 else ""
 
-        # ── Strip .ome.zarr / .zarr suffix ────────────────────────────────────
         if ".zarr/" in remainder:
             zarr_key = remainder.split(".zarr/", 1)[1]
         elif remainder.endswith(".zarr"):
@@ -253,11 +226,11 @@ def create_app(
             zarr_key = ".zgroup"
 
         # ── Look up mapper ────────────────────────────────────────────────────
-        m = get_mapper(scan_name)
+        m = get_mapper(handle)
         if m is None:
             return Response(
                 status_code=404,
-                content=f"Unknown scan: {scan_name!r}. Check /scans for available names.",
+                content=f"Unknown handle: {handle!r}. Register the sidecar via POST /open first.",
                 media_type="text/plain",
             )
 
@@ -289,14 +262,10 @@ def create_app(
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Serve Kerchunk Parquet sidecars as a Zarr v2 HTTP endpoint.",
+        description="Serve Kerchunk Parquet sidecars as a Zarr v2 HTTP endpoint. "
+                    "Sidecars are opened at runtime by path via POST /open.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
-    )
-    p.add_argument(
-        "source",
-        help="Path to a .zr.parquet sidecar file (single mode) or a directory "
-             "containing multiple sidecar files (directory mode).",
     )
     p.add_argument("--host", default=None, help="Bind host (default: 0.0.0.0).")
     p.add_argument("--port", type=int, default=None, help="TCP port (default: 8000).")
@@ -306,11 +275,7 @@ def main() -> None:
     )
     p.add_argument(
         "--token", default=os.environ.get("ZARR_TOKEN", ""),
-        help="Access token prepended to every URL path. Also read from $ZARR_TOKEN.",
-    )
-    p.add_argument(
-        "--remap", default="", metavar="OLD:NEW",
-        help="Rewrite HDF5 file paths: replace OLD prefix with NEW.",
+        help="Access token prepended to every data-URL path. Also read from $ZARR_TOKEN.",
     )
     p.add_argument(
         "--cors_origins", default=None, metavar="ORIGINS",
@@ -322,10 +287,6 @@ def main() -> None:
     config = load_config(args.config)
     server_cfg = config.get("server", {})
 
-    source = args.source
-    if not os.path.exists(source):
-        p.error(f"Not found: {source}")
-
     host = args.host or server_cfg.get("default_host", "0.0.0.0")
     port = args.port or server_cfg.get("default_port", 8000)
 
@@ -335,28 +296,19 @@ def main() -> None:
         if cors_str else server_cfg.get("cors_origins", ["*"])
     )
 
-    app = create_app(source, args.target_protocol, token=args.token, remap=args.remap, cors_origins=cors_origins)
+    app = create_app(args.target_protocol, token=args.token, cors_origins=cors_origins)
 
     display_host = "localhost" if host in ("0.0.0.0", "::") else host
     token_part = f"{args.token}/" if args.token else ""
-    directory_mode = os.path.isdir(source)
+    open_url = f"http://{display_host}:{port}/open"
+    if args.token:
+        open_url += f"?token={args.token}"
 
     print(f"\n  health:  http://{display_host}:{port}/health", flush=True)
-
-    if directory_mode:
-        print(f"  scans:   http://{display_host}:{port}/scans", flush=True)
-        zarr_url = f"http://{display_host}:{port}/{token_part}<scan-name>/data.ome.zarr"
-        print(f"\n  Zarr URL pattern:  {zarr_url}", flush=True)
-        print(f"  neuroglancer:      zarr://{zarr_url}", flush=True)
-        print(f"  volume-explorer:   http://127.0.0.1:4173/?src=<url-encoded-zarr-url>", flush=True)
-    else:
-        scan_name = os.path.basename(source).replace(".zr.parquet", "")
-        zarr_url = f"http://{display_host}:{port}/{token_part}{scan_name}/data.ome.zarr"
-        zarr_src = _url_quote(zarr_url, safe="")
-        print(f"\n  Zarr URL:         {zarr_url}", flush=True)
-        print(f"  neuroglancer:     zarr://{zarr_url}", flush=True)
-        print(f"  volume-explorer:  http://127.0.0.1:4173/?src={zarr_src}", flush=True)
-
+    print(f"  open a sidecar by path:", flush=True)
+    print(f"    curl -X POST {open_url} -H 'Content-Type: application/json' \\", flush=True)
+    print(f"         -d '{{\"path\": \"/abs/path/scan.zr.parquet\"}}'", flush=True)
+    print(f"    → returns a handle; zarr URL = http://{display_host}:{port}/{token_part}<handle>/data.ome.zarr", flush=True)
     print(f"\nPress Ctrl+C to stop.\n", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning")
 

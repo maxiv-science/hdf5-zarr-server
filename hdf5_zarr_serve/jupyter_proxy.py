@@ -34,23 +34,27 @@ def setup_zarr():
 
 
 def _volume_explorer_dist() -> str:
-    """Locate the prebuilt volume-explorer static app (the dir containing index.html).
+    """Locate the built volume-explorer static app (the dir containing index.html).
 
-    Order: $VOLUME_EXPLORER_DIST -> the in-image bake path -> common local-dev build
-    locations (sibling/checkout volume-explorer/dist/app). Returning a path that
-    actually contains index.html avoids the silent http.server 404 when the env var
-    isn't set or points somewhere stale.
+    Order: 
+    1: $VOLUME_EXPLORER_DIST (explicit override)
+    2: the installed volume-explorer-serve package (the normal case — `pip install volume-explorer-serve` ships the built app) 
+    3: the in-image bake path.
+    Returns a path that contains index.html
     """
-    candidates = [
-        os.environ.get("VOLUME_EXPLORER_DIST", ""),
-        "/opt/volume-explorer/dist/app",
-        "/opt/volume-explorer/dist-app",
-    ]
+    candidates = [os.environ.get("VOLUME_EXPLORER_DIST", "")]
+    try:
+        import volume_explorer_serve  # provided by the volume-explorer-serve package
+
+        candidates.append(volume_explorer_serve.dist_path())
+    except Exception:
+        pass
+    candidates += ["/opt/volume-explorer/dist/app", "/opt/volume-explorer/dist-app"]
+
     for c in candidates:
         if c and os.path.isfile(os.path.join(c, "index.html")):
             return c
-    # Fall back to the env value (or the image default) even if missing, so the
-    # error names a path rather than silently serving "".
+    # Fall back to a named path
     return os.environ.get("VOLUME_EXPLORER_DIST") or "/opt/volume-explorer/dist/app"
 
 

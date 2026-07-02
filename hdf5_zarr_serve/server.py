@@ -26,6 +26,7 @@ import json as _json
 import os
 import threading
 import traceback
+from collections import OrderedDict
 
 import fsspec
 import pandas as pd
@@ -87,6 +88,16 @@ def _load_mapper(parquet_path: str, target_protocol: str):
                 fh.seek(offset)
                 return fh.read(length)
 
+        def close(self) -> None:
+            """Close all open HDF5 file handles."""
+            with self._meta_lock:
+                for fh in self._handles.values():
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                self._handles.clear()
+
     return ParquetMapper()
 
 
@@ -128,8 +139,10 @@ def create_app(
     if cors_origins is None:
         cors_origins = ["*"]
 
-    # Registry: handle → mapper (and handle → source path, for diagnostics).
-    _registry: dict[str, object] = {}
+    # Registry: LRU cache of handle -> mapper. Each open sidecar keeps its ref-table
+    # in RAM and (lazily) open HDF5 file handles, so cap it and evict the least-recently-used.
+    _REGISTRY_MAX = int(os.environ.get("ZARR_REGISTRY_MAX", "4"))
+    _registry: "OrderedDict[str, object]" = OrderedDict()
     _registry_paths: dict[str, str] = {}
     _registry_lock = threading.Lock()
 
@@ -140,16 +153,29 @@ def create_app(
             raise FileNotFoundError(abspath)
         handle = hashlib.sha256(abspath.encode()).hexdigest()[:16]
         with _registry_lock:
-            if handle not in _registry:
+            if handle in _registry:
+                _registry.move_to_end(handle)  # mark most-recently-used
+            else:
                 mapper = _load_mapper(abspath, target_protocol)
                 _log_mapper(mapper, abspath, target_protocol)
                 _registry[handle] = mapper
                 _registry_paths[handle] = abspath
+                # Evict least-recently-used beyond the cap; close its handles.
+                while len(_registry) > _REGISTRY_MAX:
+                    old_handle, old_mapper = _registry.popitem(last=False)
+                    _registry_paths.pop(old_handle, None)
+                    close = getattr(old_mapper, "close", None)
+                    if callable(close):
+                        close()
+                    print(f"[server] evicted {old_handle} (registry cap {_REGISTRY_MAX})", flush=True)
         return handle
 
     def get_mapper(handle: str):
         with _registry_lock:
-            return _registry.get(handle)
+            mapper = _registry.get(handle)
+            if mapper is not None:
+                _registry.move_to_end(handle)  # a served request refreshes LRU order
+            return mapper
 
     print("[server] sidecars are registered at runtime via POST /open", flush=True)
 

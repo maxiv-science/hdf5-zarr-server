@@ -1,10 +1,9 @@
 # hdf5-zarr-serve default configuration
 #
-# Override any value by placing hdf5_zarr_serve.yaml in your working directory,
-# or by passing --config /path/to/config.yaml on the CLI.
+# Override any value by passing --config /path/to/config.yaml on the CLI.
 # Only keys you set are overridden; everything else falls back to these defaults.
 #
-# Example minimal override file (~/myproject/hdf5_zarr_serve.yaml):
+# Example minimal override file (pass with --config):
 #
 #   sidecar:
 #     pixel_size_sources:

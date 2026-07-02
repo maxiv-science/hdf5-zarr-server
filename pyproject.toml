@@ -42,6 +42,7 @@ jupyterhub   = ["jupyter-server-proxy>=4"]
 [project.scripts]
 hdf5-zarr-sidecar = "hdf5_zarr_serve.sidecar:main"
 hdf5-zarr-serve   = "hdf5_zarr_serve.server:main"
+hdf5-zarr-open    = "hdf5_zarr_serve.open_cli:main"
 zarr-session      = "hdf5_zarr_serve.session:main"
 
 # jupyter-server-proxy discovers proxied apps via this entry-point group.

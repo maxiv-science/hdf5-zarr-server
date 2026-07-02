@@ -195,7 +195,12 @@ def create_app(
         except Exception as exc:  # malformed parquet, etc.
             raise HTTPException(400, f"Could not open sidecar: {exc}")
         tok = f"{token}/" if token else ""
-        return {"handle": handle, "scan_url": f"/{tok}{handle}/data.ome.zarr"}
+        scan_url = f"/{tok}{handle}/data.ome.zarr"
+        # Echo the ready-to-use URL to the server console so a CLI user sees the result
+        host = request.headers.get("host", "")
+        full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
+        print(f"[server] opened {os.path.basename(path)}: {full}", flush=True)
+        return {"handle": handle, "scan_url": scan_url}
 
     @app.get("/{full_path:path}")
     def read_chunk(full_path: str) -> Response:
@@ -305,10 +310,6 @@ def main() -> None:
         open_url += f"?token={args.token}"
 
     print(f"\n  health:  http://{display_host}:{port}/health", flush=True)
-    print(f"  open a sidecar by path:", flush=True)
-    print(f"    curl -X POST {open_url} -H 'Content-Type: application/json' \\", flush=True)
-    print(f"         -d '{{\"path\": \"/abs/path/scan.zr.parquet\"}}'", flush=True)
-    print(f"    → returns a handle; zarr URL = http://{display_host}:{port}/{token_part}<handle>/data.ome.zarr", flush=True)
     print(f"\nPress Ctrl+C to stop.\n", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning")
 

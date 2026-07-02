@@ -1,39 +1,42 @@
 # hdf5-zarr-serve
 
-Serve HDF5 CT reconstruction pyramids as [OME-Zarr](https://ngff.openmicroscopy.org/) over HTTP — **no data copy, no conversion**.
+Serve HDF5 CT reconstruction pyramids as [OME-Zarr](https://ngff.openmicroscopy.org/) over HTTP — **no data copy, no conversion**. 
 
-CT pipelines at synchrotron facilities produce large HDF5 reconstruction pyramids (full-resolution plus downscaled levels). Modern 3-D viewers like [volume-explorer](https://github.com/qim3d/volume-explorer) and [Neuroglancer](https://neuroglancer-demo.appspot.com) expect OME-Zarr over HTTP. Normally bridging the two requires a full format conversion — slow and doubles storage.
+CT pipelines produce large HDF5 reconstruction pyramids (full-resolution plus downscaled levels). 3-D viewers like [volume-explorer](https://github.com/qim3d/volume-explorer) and [Neuroglancer](https://neuroglancer-demo.appspot.com) expect OME-Zarr over HTTP.
 
-`hdf5-zarr-serve` takes a different approach: a small [Kerchunk](https://fsspec.github.io/kerchunk/) **sidecar** (a few MB `.zr.parquet` file) records where each chunk lives inside the original HDF5 files. A lightweight [FastAPI](https://fastapi.tiangolo.com/) server reads that sidecar and serves the data as a virtual Zarr v2 HTTP store on the fly. Viewers stream only the chunks they need.
+`hdf5-zarr-serve` creates a small [Kerchunk](https://fsspec.github.io/kerchunk/) **sidecar** (a few MB `.zr.parquet` file for ~ TB datasets) recording where each chunk lives inside the original HDF5 files. A lightweight [FastAPI](https://fastapi.tiangolo.com/) server reads that sidecar and serves the data as a virtual Zarr v2 HTTP store on the fly. Viewers stream only the chunks they need. 
 
----
+For this to work effectively the HDF5 data must be chunked/tiled efficiently for 3D rendering (we currently use blocks of [64, 64, 64] at uint16).
 
 ## Quick start
 
 ```bash
 # Install
-pip install hdf5-zarr-serve
+pip install git+https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-server.git
 
-# Generate sidecar (auto-discovers pyramid files and pixel size)
+# Generate a sidecar (auto-discovers pyramid files and pixel size)
 hdf5-zarr-sidecar scan.zr.parquet --scan_dir /data/scan-0470/
 
-# Start server
-hdf5-zarr-serve scan.zr.parquet --token mytoken
+# Start the server (opens sidecars at runtime via POST /open)
+hdf5-zarr-serve --token mytoken
 ```
 
-The server prints the Zarr URL and ready-to-use viewer URLs on startup.
+**Open in QIM volume-explorer**
 
-**Open in volume-explorer** — paste the printed URL into your browser:
+```bash
+# install volume-explorer
+volume-explorer
+
+copy url from hdf5-zarr-serve into volume-explorer
 ```
-http://<volume-explorer-host>/?src=http%3A%2F%2Flocalhost%3A8000%2Fmytoken%2Fdata.ome.zarr
-```
+
+Inside MAX IV JupyterHub **right-click "Open in Volume Explorer"** on sidecar file (e.g. `.zr.parquet` extension)
+
 
 **Open in Neuroglancer** — add an Image layer and paste:
+```bash
+zarr://http://localhost:8000/mytoken/<handle>/data.ome.zarr
 ```
-zarr://http://localhost:8000/mytoken/data.ome.zarr
-```
-
----
 
 ## Supported HDF5 layouts
 
@@ -47,8 +50,8 @@ zarr://http://localhost:8000/mytoken/data.ome.zarr
 | Configurable data path | ✓ (`--data_path exchange/data`) |
 
 Pyramid levels are detected by filename:
-- `*_recon.h5` → level 0 (full resolution)
-- `*_downscale_04.h5` → 4× downscaled level
+- `*_recon.h5` -> level 0 (full resolution)
+- `*_downscale_04.h5` -> 4× downscaled level
 - etc.
 
 ---
@@ -57,78 +60,64 @@ Pyramid levels are detected by filename:
 
 ### `hdf5-zarr-sidecar`
 
+Three input modes (mutually exclusive):
+
 ```
 hdf5-zarr-sidecar OUTPUT.zr.parquet --scan_dir DIR [OPTIONS]
 hdf5-zarr-sidecar OUTPUT.zr.parquet --files a_recon.h5 a_downscale_04.h5 ... [OPTIONS]
+hdf5-zarr-sidecar OUTPUT.zr.parquet --recon_file scan_recon.h5 [OPTIONS]
 
+Modes:
+  --scan_dir    DIR    Auto-discover a pyramid of separate HDF5 files from a dir
+  --files       H5...  Explicit list of separate pyramid files (finest → coarsest)
+  --recon_file  H5     A reconstruction VDS entry point (recon.h5): level 0 is
+                       --data_path, downscale levels auto-discovered from the
+                       <data_path>_NN virtual datasets. (reconblazer output.)
 Options:
-  --scan_dir    DIR    Auto-discover pyramid from this directory
-  --files       H5...  Explicit list of HDF5 files (ordered finest → coarsest)
   --pixel_size  FLOAT  Voxel size in metres (auto-read from HDF5 attrs if omitted)
-  --data_path   STR    HDF5 dataset path (auto-detected if omitted)
-  --relative_paths     Store HDF5 paths relative to the sidecar (more portable)
+  --data_path   STR    HDF5 dataset path (auto-detected / defaults to exchange/data)
   --force              Overwrite existing sidecar
 ```
 
 ### `hdf5-zarr-serve`
 
 ```
-hdf5-zarr-serve SIDECAR.zr.parquet [OPTIONS]
+hdf5-zarr-serve [OPTIONS]          # sidecars are opened at runtime via POST /open
 
 Options:
-  --host        STR    Bind host (default: 0.0.0.0)
-  --port        INT    TCP port (default: 8000)
-  --token       STR    Access token prepended to URL path (also: $ZARR_TOKEN)
-  --remap       OLD:NEW  Rewrite HDF5 paths (useful if data was remounted)
+  --host         STR   Bind host (default: 0.0.0.0)
+  --port         INT   TCP port (default: 8000)
+  --token        STR   Access token prepended to data-URL paths (also: $ZARR_TOKEN)
   --cors_origins STR   Comma-separated allowed CORS origins (default: *)
+
+POST /open  {"path": "/abs/scan.zr.parquet"}  → {"handle", "scan_url"}
+GET  /<token>/<handle>/data.ome.zarr/…        → zarr v2 chunks/metadata
 ```
 
----
+## Jupyterlab
 
-## Deployment
-
-### Single-user (SSH tunnel)
-
-No proxy needed. Generate a token and tunnel the port:
+There is a jupyterlab extension that will allow for easier deployment
 
 ```bash
-# On HPC node
-hdf5-zarr-serve scan.zr.parquet --token $(python -c "import secrets; print(secrets.token_urlsafe(16))")
+conda create -n zarr-viewer python=3.12 -y
+conda activate zarr-viewer
 
-# On laptop — forward both the server and viewer ports
-ssh -L 8000:localhost:8000 -L 4173:localhost:4173 user@hpc-node
+conda install -c conda-forge jupyterlab jupyter-server-proxy nodejs -y
+
+# 1. hdf5-zarr-serve (zarr server), sidecar CLI, the `zarr` server-proxy entry.
+git clone https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-server.git
+pip install "./hdf5-zarr-server[jupyterhub]"
+
+# 2. hdf5-zarr-viewer-jupyterlab - the right-click "Volume Explorer" labextension.
+git clone https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-viewer-jupyterlab.git
+pip install ./hdf5-zarr-viewer-jupyterlab
+
+# 3. volume-explorer-serve — the volume-explorer web app as a static build (pulls volume-explorer as a git SUBMODULE)
+git clone --recurse-submodules https://gitlab.maxiv.lu.se/danwhi/volume-explorer-serve.git
+pip install ./volume-explorer-serve
+
+jupyter lab
 ```
-
-### Shared / multi-user (MAX IV JupyterHub)
-
-`hdf5-zarr-serve` is auth-agnostic — it serves bytes; an upstream layer handles
-HTTPS + auth. At MAX IV it's hosted **inside JupyterHub** via jupyter-server-proxy,
-with a right-click **"Open in Volume Explorer"** on `.zr.parquet` sidecars. See
-**[docs/JUPYTERHUB_DEPLOYMENT.md](docs/JUPYTERHUB_DEPLOYMENT.md)** for the design and
-**[deploy/review/](deploy/review/)** for the image build + spawn-profile snippet.
-
----
-
-## Viewers
-
-| Viewer | Connection |
-|--------|-----------|
-| [volume-explorer](https://github.com/qim3d/volume-explorer) | `?src=http://localhost:8000/<token>/data.ome.zarr` |
-| [Neuroglancer](https://neuroglancer-demo.appspot.com) | Add layer → paste `zarr://http://localhost:8000/<token>/data.ome.zarr` |
-| Neuroglancer (Python launcher) | `python examples/neuroglancer_serve.py http://localhost:8000/<token>/data.ome.zarr` |
-
----
-
-## Development
-
-```bash
-git clone https://github.com/maxiv-science/hdf5-zarr-serve
-cd hdf5-zarr-serve
-pip install -e ".[dev]"
-pytest
-```
-
----
 
 ## License
 

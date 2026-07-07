@@ -4,7 +4,7 @@ The server holds no fixed source. Sidecars are registered at runtime by absolute
 path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
     POST /open  {"path": "/abs/path/scan.zr.parquet"}
-      → {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
+      -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
 
     GET  /<token>/<handle>/data.ome.zarr/…   -> zarr v2 chunks/metadata
 
@@ -330,7 +330,6 @@ def main() -> None:
     app = create_app(args.target_protocol, token=args.token, cors_origins=cors_origins)
 
     display_host = "localhost" if host in ("0.0.0.0", "::") else host
-    token_part = f"{args.token}/" if args.token else ""
     open_url = f"http://{display_host}:{port}/open"
     if args.token:
         open_url += f"?token={args.token}"

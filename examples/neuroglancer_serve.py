@@ -16,7 +16,7 @@ Usage
     python neuroglancer_serve.py http://localhost:8000/mytoken/data.ome.zarr
 
     # Or paste this into the neuroglancer web UI directly (no script needed):
-    #   https://neuroglancer-demo.appspot.com → Add layer → Zarr
+    #   https://neuroglancer-demo.appspot.com -> Add layer -> Zarr
     #   zarr://http://localhost:8000/mytoken/data.ome.zarr
 """
 

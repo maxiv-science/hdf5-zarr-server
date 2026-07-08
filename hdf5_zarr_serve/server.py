@@ -63,9 +63,19 @@ def _load_mapper(parquet_path: str, target_protocol: str):
     class ParquetMapper:
         def __init__(self) -> None:
             self._index = df.set_index("key")
-            self._handles: dict[str, object] = {}
+            self._fds: dict[str, int] = {}          # local files: raw fd, os.pread
+            self._handles: dict[str, object] = {}   # remote protocols: fsspec + lock
             self._locks: dict[str, threading.Lock] = {}
             self._meta_lock = threading.Lock()
+            self._local = target_protocol == "file"
+
+        def _get_fd(self, path: str) -> int:
+            with self._meta_lock:
+                fd = self._fds.get(path)
+                if fd is None:
+                    fd = os.open(path, os.O_RDONLY)
+                    self._fds[path] = fd
+                return fd
 
         def _get_handle_and_lock(self, path: str):
             with self._meta_lock:
@@ -83,6 +93,11 @@ def _load_mapper(parquet_path: str, target_protocol: str):
             if pd.notna(raw):
                 return raw.encode("utf-8") if isinstance(raw, str) else raw
             path, offset, length = row["path"], int(row["offset"]), int(row["length"])
+            if self._local:
+                # pread is a positional read on a shared fd — thread-safe with no
+                # lock and no seek, so concurrent chunk requests hit the filesystem
+                # in parallel instead of serializing on one handle.
+                return os.pread(self._get_fd(path), length, offset)
             fh, lock = self._get_handle_and_lock(path)
             with lock:
                 fh.seek(offset)
@@ -91,6 +106,12 @@ def _load_mapper(parquet_path: str, target_protocol: str):
         def close(self) -> None:
             """Close all open HDF5 file handles."""
             with self._meta_lock:
+                for fd in self._fds.values():
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._fds.clear()
                 for fh in self._handles.values():
                     try:
                         fh.close()

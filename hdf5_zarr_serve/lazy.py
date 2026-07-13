@@ -9,11 +9,12 @@ first request for each chunk pays one cheap index lookup, cached thereafter.
 
 Metadata resolution order:
   1. Embedded OME-NGFF attributes on the HDF5 root group:
-       multiscales   — JSON string, the standard OME-NGFF v0.4 block whose
-                       dataset "path" entries are HDF5 dataset paths
-                       (e.g. "exchange/data", "exchange/data_02")
-       pixel_size_m  — float, isotropic voxel size in metres (used only when
-                       no multiscales attribute is present)
+       multiscales — JSON string, the standard OME-NGFF v0.4 block whose
+                     dataset "path" entries are HDF5 dataset paths
+                     (e.g. "exchange/data", "exchange/data_02"); voxel size is
+                     encoded in its coordinateTransformations
+       omero       — JSON string, OME-NGFF display metadata (channel window);
+                     copied verbatim into the served .zattrs when present
   2. Auto-detection via the same config heuristics the sidecar generator uses
      (sidecar.data_paths / sidecar.pixel_size_sources in defaults.yaml).
 
@@ -43,7 +44,21 @@ from .sidecar import (
 )
 
 _MULTISCALES_ATTR = "multiscales"
-_PIXEL_SIZE_ATTR = "pixel_size_m"
+_OMERO_ATTR = "omero"
+
+
+def _read_json_attr(h5_path: str, attr: str):
+    """Parse a JSON-string root attribute; None when absent."""
+    with h5py.File(h5_path, "r") as f:
+        raw = f.attrs.get(attr)
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed {attr!r} root attribute in {h5_path}: {exc}")
 
 
 class _Level:
@@ -62,16 +77,9 @@ class _Level:
 
 def _read_embedded_multiscales(h5_path: str) -> Optional[list]:
     """Return the parsed multiscales list from the root attribute, or None."""
-    with h5py.File(h5_path, "r") as f:
-        raw = f.attrs.get(_MULTISCALES_ATTR)
-    if raw is None:
+    parsed = _read_json_attr(h5_path, _MULTISCALES_ATTR)
+    if parsed is None:
         return None
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Malformed 'multiscales' root attribute in {h5_path}: {exc}")
     if not isinstance(parsed, list) or not parsed or "datasets" not in parsed[0]:
         raise ValueError(f"'multiscales' root attribute in {h5_path} is not an OME-NGFF multiscales list")
     return parsed
@@ -214,6 +222,9 @@ class LazyHdf5Mapper:
         self._h5_path = os.path.abspath(h5_path)
 
         level_keys, zattrs = _discover_levels(self._h5_path, data_path, config)
+        omero = _read_json_attr(self._h5_path, _OMERO_ATTR)
+        if omero is not None:
+            zattrs["omero"] = omero
         self._levels: list[_Level] = [_build_level(self._h5_path, k) for k in level_keys]
 
         self._meta: dict[str, bytes] = {
@@ -315,14 +326,16 @@ class LazyHdf5Mapper:
             self._fds.clear()
 
 
-def annotate_hdf5(h5_path: str, multiscales: list, pixel_size_m: Optional[float] = None) -> None:
+def annotate_hdf5(h5_path: str, multiscales: list, omero: Optional[dict] = None) -> None:
     """Write the OME-NGFF metadata attributes onto an HDF5 file's root group.
 
     ``multiscales`` is the OME-NGFF v0.4 list whose dataset paths are HDF5
-    dataset paths. Stored as a JSON string attribute so sidecar generators and
-    the lazy mapper can copy it verbatim.
+    dataset paths (voxel size lives in its coordinateTransformations).
+    ``omero`` is the optional OME-NGFF display-metadata dict (channel window).
+    Both are stored as JSON string attributes so sidecar generators and the
+    lazy mapper can copy them verbatim.
     """
     with h5py.File(h5_path, "r+") as f:
         f.attrs[_MULTISCALES_ATTR] = json.dumps(multiscales)
-        if pixel_size_m is not None:
-            f.attrs[_PIXEL_SIZE_ATTR] = float(pixel_size_m)
+        if omero is not None:
+            f.attrs[_OMERO_ATTR] = json.dumps(omero)

@@ -462,29 +462,39 @@ def make_sidecar_from_recon(
         all_datasets.append((_downscale_factor_from_key(ds_key), level_idx))
 
     pixel_um = pixel_size_m * 1e6
-    combined_refs[".zattrs"] = json.dumps(
-        {
-            "multiscales": [
-                {
-                    "version": "0.4",
-                    "axes": [
-                        {"name": "z", "type": "space", "unit": "micrometer"},
-                        {"name": "y", "type": "space", "unit": "micrometer"},
-                        {"name": "x", "type": "space", "unit": "micrometer"},
-                    ],
-                    "datasets": [
-                        {
-                            "path": str(level_idx),
-                            "coordinateTransformations": [
-                                {"type": "scale", "scale": [pixel_um * factor] * 3},
-                            ],
-                        }
-                        for factor, level_idx in all_datasets
-                    ],
-                }
-            ]
-        }
-    )
+    zattrs = {
+        "multiscales": [
+            {
+                "version": "0.4",
+                "axes": [
+                    {"name": "z", "type": "space", "unit": "micrometer"},
+                    {"name": "y", "type": "space", "unit": "micrometer"},
+                    {"name": "x", "type": "space", "unit": "micrometer"},
+                ],
+                "datasets": [
+                    {
+                        "path": str(level_idx),
+                        "coordinateTransformations": [
+                            {"type": "scale", "scale": [pixel_um * factor] * 3},
+                        ],
+                    }
+                    for factor, level_idx in all_datasets
+                ],
+            }
+        ]
+    }
+    # Copy embedded OME-NGFF display metadata (channel window) when present,
+    # so viewers open sidecar-served data with the same contrast as lazy mode.
+    with h5py.File(recon_file, "r") as hf:
+        raw_omero = hf.attrs.get("omero")
+    if raw_omero is not None:
+        if isinstance(raw_omero, bytes):
+            raw_omero = raw_omero.decode("utf-8")
+        try:
+            zattrs["omero"] = json.loads(raw_omero)
+        except (TypeError, ValueError):
+            print("[sidecar] WARNING: malformed 'omero' root attribute — skipped", flush=True)
+    combined_refs[".zattrs"] = json.dumps(zattrs)
     _write_refs_parquet(combined_refs, output_path)
 
 

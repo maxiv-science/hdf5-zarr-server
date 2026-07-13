@@ -34,7 +34,10 @@ sidecar:
   #
   # The first source that resolves to a finite positive number wins.
   pixel_size_sources:
-    - hdf5_path: /settings/correction_arguments/phase_retrieval/pixel_size
+    # reconblazer convention: tomopy phase-retrieval kwargs (tomopy uses cm)
+    - hdf5_path: /settings/correction_arguments/phase_retrieval_kwargs/pixel_size
+      unit: cm
+    - hdf5_path: /settings/file_definitions/pixel_size
       unit: cm
     # DXChange convention: attribute directly on the volume dataset
     - hdf5_path: exchange/data

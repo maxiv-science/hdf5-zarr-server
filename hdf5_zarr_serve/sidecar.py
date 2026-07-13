@@ -30,6 +30,44 @@ import pandas as pd
 from .config import load_config
 
 
+# Reserved (non-zarr) sidecar key holding the source-file staleness manifest:
+# a JSON list of {"path", "size", "mtime_ns"} recorded at generation time.
+# Zarr clients never request it; the server validates it on /open.
+SOURCES_KEY = ".zsources"
+
+
+class StaleSidecarError(Exception):
+    """The sidecar's source HDF5 files changed since it was generated."""
+
+
+def validate_sources(manifest_json: str | bytes, sidecar_dir: str) -> None:
+    """Check the .zsources manifest against the files on disk.
+
+    Byte offsets in a sidecar are only valid for the exact file contents they
+    were scanned from — a rewritten or truncated HDF5 silently serves garbage.
+    Raises StaleSidecarError listing every missing/changed source file.
+    """
+    problems: list[str] = []
+    for entry in json.loads(manifest_json):
+        path = entry["path"]
+        if not os.path.isabs(path):
+            path = os.path.normpath(os.path.join(sidecar_dir, path))
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            problems.append(f"{path}: missing")
+            continue
+        if st.st_size != entry["size"]:
+            problems.append(f"{path}: size changed ({entry['size']} -> {st.st_size} bytes)")
+        elif st.st_mtime_ns != entry["mtime_ns"]:
+            problems.append(f"{path}: modified since sidecar generation")
+    if problems:
+        raise StaleSidecarError(
+            "Sidecar is stale — source HDF5 files changed since it was generated. "
+            "Regenerate it (hdf5-zarr-sidecar ... --force):\n  " + "\n  ".join(problems)
+        )
+
+
 # Unit conversion factors to metres
 _UNIT_TO_M: dict[str, float] = {
     "m": 1.0, "metre": 1.0, "meter": 1.0, "metres": 1.0, "meters": 1.0,
@@ -126,6 +164,23 @@ def read_pixel_size(
                 return value
 
     return None
+
+
+def resolve_pixel_size(
+    h5_path: str,
+    explicit: Optional[float] = None,
+    config: Optional[dict] = None,
+) -> Optional[float]:
+    """Return *explicit* if given, else auto-read from *h5_path* via the config
+    sources. None when neither yields a value."""
+    if explicit is not None:
+        return explicit
+    if config is None:
+        config = load_config()
+    pixel_size = read_pixel_size(h5_path, config["sidecar"]["pixel_size_sources"])
+    if pixel_size is not None:
+        print(f"[sidecar] auto-detected pixel_size: {pixel_size:.4e} m")
+    return pixel_size
 
 
 def discover_pyramid(scan_dir: str) -> list[tuple[int, str]]:
@@ -252,7 +307,7 @@ def make_sidecar(
         }
     )
 
-    _write_refs_parquet(combined_refs, output_path)
+    _write_refs_parquet(combined_refs, output_path, source_files=[p for _, p in levels])
     print(f"[sidecar] wrote {output_path} ({len(levels)} levels)")
 
 
@@ -433,12 +488,25 @@ def make_sidecar_from_recon(
     _write_refs_parquet(combined_refs, output_path)
 
 
-def _write_refs_parquet(refs: dict, output_path: str) -> None:
+def _write_refs_parquet(refs: dict, output_path: str, source_files: Optional[list[str]] = None) -> None:
     """Write a {zarr_key -> ref} mapping to a .zr.parquet sidecar.
 
     A ref is either a str (inline metadata like .zgroup/.zattrs/.zarray) or a
     [path, offset, length] list (a chunk stored in an HDF5 file).
+
+    Also records a SOURCES_KEY manifest (size + mtime of every source HDF5) so
+    the server can detect a stale sidecar at /open instead of serving garbage.
+    Sources are the files the refs point into, plus *source_files* — needed
+    because kerchunk inlines small chunks, leaving no file refs to derive from.
     """
+    source_paths = {val[0] for val in refs.values() if isinstance(val, list)}
+    source_paths.update(os.path.abspath(p) for p in (source_files or []))
+    manifest = []
+    for p in sorted(source_paths):
+        st = os.stat(p)
+        manifest.append({"path": p, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    refs = {**refs, SOURCES_KEY: json.dumps(manifest)}
+
     rows = []
     for key, val in refs.items():
         if isinstance(val, list):
@@ -517,27 +585,6 @@ def main() -> None:
             "Use --force to regenerate."
         )
 
-    # ── Recon/VDS mode ────────────────────────────────────────────────────────
-    if args.recon_file:
-        data_path = args.data_path or "exchange/data"
-        pixel_size = args.pixel_size
-        if pixel_size is None:
-            pixel_size = read_pixel_size(args.recon_file, config["sidecar"]["pixel_size_sources"])
-            if pixel_size is None:
-                p.error(
-                    "Could not read pixel_size from the recon file.\n"
-                    "Pass --pixel_size explicitly, or add the correct source to "
-                    "sidecar.pixel_size_sources in your config file."
-                )
-            print(f"[sidecar] auto-detected pixel_size: {pixel_size:.4e} m")
-        make_sidecar_from_recon(
-            output_path=args.output_path,
-            recon_file=args.recon_file,
-            pixel_size_m=pixel_size,
-            data_path=data_path,
-        )
-        return
-
     if args.scan_dir:
         levels = discover_pyramid(args.scan_dir)
         if not levels:
@@ -545,27 +592,33 @@ def main() -> None:
         files = [path for _, path in levels]
         print(f"[sidecar] discovered {len(files)} files in {args.scan_dir}")
     else:
-        files = args.files
+        files = args.files  # None in --recon_file mode
 
-    pixel_size = args.pixel_size
+    # Pixel size: --pixel_size wins, else auto-read from the source HDF5 file.
+    source_h5 = args.recon_file or files[0]
+    pixel_size = resolve_pixel_size(source_h5, args.pixel_size, config)
     if pixel_size is None:
-        full_res = files[0]
-        pixel_size = read_pixel_size(full_res, config["sidecar"]["pixel_size_sources"])
-        if pixel_size is None:
-            p.error(
-                "Could not read pixel_size from HDF5 file.\n"
-                "Pass --pixel_size explicitly, or add the correct source to "
-                "sidecar.pixel_size_sources in your config file."
-            )
-        print(f"[sidecar] auto-detected pixel_size: {pixel_size:.4e} m")
+        p.error(
+            "Could not read pixel_size from the HDF5 file.\n"
+            "Pass --pixel_size explicitly, or add the correct source to "
+            "sidecar.pixel_size_sources in your config file."
+        )
 
-    make_sidecar(
-        files=files,
-        output_path=args.output_path,
-        pixel_size_m=pixel_size,
-        data_path=args.data_path,
-        config=config,
-    )
+    if args.recon_file:
+        make_sidecar_from_recon(
+            output_path=args.output_path,
+            recon_file=args.recon_file,
+            pixel_size_m=pixel_size,
+            data_path=args.data_path or "exchange/data",
+        )
+    else:
+        make_sidecar(
+            files=files,
+            output_path=args.output_path,
+            pixel_size_m=pixel_size,
+            data_path=args.data_path,
+            config=config,
+        )
 
 
 if __name__ == "__main__":

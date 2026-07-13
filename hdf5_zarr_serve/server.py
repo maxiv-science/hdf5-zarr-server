@@ -1,12 +1,18 @@
-"""Serve Kerchunk Parquet sidecars as Zarr-compatible HTTP endpoints.
+"""Serve HDF5 CT reconstructions as Zarr-compatible HTTP endpoints.
 
-The server holds no fixed source. Sidecars are registered at runtime by absolute
+The server holds no fixed source. Sources are registered at runtime by absolute
 path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
-    POST /open  {"path": "/abs/path/scan.zr.parquet"}
+    POST /open  {"path": "/abs/path/scan.zr.parquet"}   # kerchunk sidecar
+    POST /open  {"path": "/abs/path/scan_recon.h5"}     # direct HDF5, no sidecar
       -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
 
     GET  /<token>/<handle>/data.ome.zarr/…   -> zarr v2 chunks/metadata
+
+Direct HDF5 mode resolves chunk byte offsets on demand from the HDF5 chunk
+index (one B-tree probe per chunk, cached) — no pre-generated sidecar needed.
+Pyramid/pixel-size metadata comes from embedded ``multiscales``/``pixel_size_m``
+root attributes when present, else from the config auto-detection heuristics.
 
 
 Deployment
@@ -28,6 +34,7 @@ import threading
 import traceback
 from collections import OrderedDict
 
+import anyio.to_thread
 import fsspec
 import pandas as pd
 import uvicorn
@@ -36,6 +43,32 @@ from fastapi.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from .config import load_config
+from .lazy import LazyHdf5Mapper
+from .sidecar import (
+    SOURCES_KEY,
+    StaleSidecarError,
+    make_sidecar_from_recon,
+    resolve_pixel_size,
+    validate_sources,
+)
+
+_HDF5_EXTENSIONS = (".h5", ".hdf5", ".nxs")
+
+
+def _build_sidecar(h5_path: str, sidecar_path: str, data_path: str) -> None:
+    """Generate a sidecar for a recon master file (runs in a worker thread)."""
+    pixel_size = resolve_pixel_size(h5_path)
+    if pixel_size is None:
+        raise ValueError(
+            "Could not read pixel_size from the HDF5 file. Add the correct source "
+            "to sidecar.pixel_size_sources in the config."
+        )
+    make_sidecar_from_recon(
+        output_path=sidecar_path,
+        recon_file=h5_path,
+        pixel_size_m=pixel_size,
+        data_path=data_path,
+    )
 
 
 # ── Parquet mapper ─────────────────────────────────────────────────────────────
@@ -122,6 +155,21 @@ def _load_mapper(parquet_path: str, target_protocol: str):
     return ParquetMapper()
 
 
+def _validate_mapper_sources(mapper, parquet_path: str) -> None:
+    """Reject a sidecar whose source HDF5 files changed since generation.
+
+    Uses the SOURCES_KEY manifest written at generation time. Sidecars from
+    before the manifest existed are allowed through with a log note.
+    Raises StaleSidecarError on any missing/changed source.
+    """
+    try:
+        manifest = mapper[SOURCES_KEY]
+    except KeyError:
+        print(f"[server] {os.path.basename(parquet_path)}: no source manifest — skipping staleness check", flush=True)
+        return
+    validate_sources(manifest, os.path.dirname(parquet_path))
+
+
 def _log_mapper(mapper, parquet_path: str, target_protocol: str) -> None:
     """Print startup diagnostics for a loaded mapper."""
     df_paths = (
@@ -167,18 +215,32 @@ def create_app(
     _registry_paths: dict[str, str] = {}
     _registry_lock = threading.Lock()
 
-    def register_sidecar(parquet_path: str) -> str:
-        """Load (if needed) and register a sidecar by absolute path; return its handle."""
-        abspath = os.path.abspath(os.path.expanduser(parquet_path))
+    def register_sidecar(source_path: str) -> str:
+        """Load (if needed) and register a source by absolute path; return its handle.
+
+        A ``.zr.parquet`` path loads a kerchunk sidecar; an ``.h5``/``.hdf5``/
+        ``.nxs`` path is served directly (lazy mode — chunk offsets resolved on
+        demand from the HDF5 chunk index, no sidecar needed).
+        """
+        abspath = os.path.abspath(os.path.expanduser(source_path))
         if not os.path.isfile(abspath):
             raise FileNotFoundError(abspath)
+        is_hdf5 = abspath.lower().endswith(_HDF5_EXTENSIONS)
+        if is_hdf5 and target_protocol != "file":
+            raise ValueError("Direct HDF5 serving requires local files (--target_protocol file).")
         handle = hashlib.sha256(abspath.encode()).hexdigest()[:16]
         with _registry_lock:
             if handle in _registry:
                 _registry.move_to_end(handle)  # mark most-recently-used
             else:
-                mapper = _load_mapper(abspath, target_protocol)
-                _log_mapper(mapper, abspath, target_protocol)
+                if is_hdf5:
+                    mapper = LazyHdf5Mapper(abspath)
+                    print(f"[server] loaded {abspath} (lazy HDF5 mode)", flush=True)
+                else:
+                    mapper = _load_mapper(abspath, target_protocol)
+                    if target_protocol == "file":
+                        _validate_mapper_sources(mapper, abspath)
+                    _log_mapper(mapper, abspath, target_protocol)
                 _registry[handle] = mapper
                 _registry_paths[handle] = abspath
                 # Evict least-recently-used beyond the cap; close its handles.
@@ -200,7 +262,24 @@ def create_app(
 
     print("[server] sidecars are registered at runtime via POST /open", flush=True)
 
-    app = FastAPI(title="hdf5-zarr-serve", docs_url=None, redoc_url=None)
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _lifespan(_app):
+        yield
+        # Close every registered mapper's HDF5/file handles on shutdown.
+        # Dangling h5py handles left to the GC can deadlock against h5py's
+        # global lock when other threads (e.g. zarr's sync loop) trigger
+        # collection — close deterministically instead.
+        with _registry_lock:
+            for mapper in _registry.values():
+                close = getattr(mapper, "close", None)
+                if callable(close):
+                    close()
+            _registry.clear()
+            _registry_paths.clear()
+
+    app = FastAPI(title="hdf5-zarr-serve", docs_url=None, redoc_url=None, lifespan=_lifespan)
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
     app.add_middleware(
         CORSMiddleware,
@@ -216,11 +295,13 @@ def create_app(
 
     @app.post("/open")
     async def open_sidecar(request: Request) -> dict:
-        """Register a sidecar by absolute path; return an opaque handle + zarr URL.
+        """Register a data source by absolute path; return an opaque handle + zarr URL.
 
-        Body: {"path": "/abs/path/scan.zr.parquet"}. The server reads any file the
-        invoking user can read (it runs as that user). Used by the viewer / the
-        JupyterLab right-click action.
+        Body: {"path": "/abs/path/scan.zr.parquet"} for a kerchunk sidecar, or
+        {"path": "/abs/path/scan_recon.h5"} to serve the HDF5 directly with no
+        sidecar (chunk offsets resolved lazily from the HDF5 chunk index). The
+        server reads any file the invoking user can read (it runs as that
+        user). Used by the viewer / the JupyterLab right-click action.
 
         No token is required to call /open: it's reachable only through the
         authenticated Jupyter proxy, and the returned ``scan_url`` already embeds
@@ -236,11 +317,16 @@ def create_app(
         if not path:
             raise HTTPException(400, "Missing 'path'.")
         try:
-            handle = register_sidecar(path)
+            handle = await anyio.to_thread.run_sync(register_sidecar, path)
         except FileNotFoundError:
-            raise HTTPException(404, f"Sidecar not found: {path}")
+            raise HTTPException(404, f"File not found: {path}")
+        except StaleSidecarError as exc:
+            print(f"[server] REJECTED stale sidecar {path}: {exc}", flush=True)
+            raise HTTPException(409, str(exc))
+        except ValueError as exc:  # unresolvable metadata, contiguous dataset, ...
+            raise HTTPException(400, str(exc))
         except Exception as exc:  # malformed parquet, etc.
-            raise HTTPException(400, f"Could not open sidecar: {exc}")
+            raise HTTPException(400, f"Could not open {os.path.basename(path)}: {exc}")
         tok = f"{token}/" if token else ""
         scan_url = f"/{tok}{handle}/data.ome.zarr"
         # Echo the ready-to-use URL to the server console so a CLI user sees the result
@@ -248,6 +334,44 @@ def create_app(
         full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
         print(f"[server] opened {os.path.basename(path)}: {full}", flush=True)
         return {"handle": handle, "scan_url": scan_url}
+
+    @app.post("/sidecar")
+    async def generate_sidecar(request: Request) -> dict:
+        """Generate a .zr.parquet sidecar next to a recon master .h5 file.
+
+        Body: {"path": "/abs/scan-0035_dxchange_recon.h5",
+               "force": false, "data_path": "exchange/data"}.
+        Returns {"sidecar": "/abs/…zr.parquet", "created": true|false} — created
+        is false when the sidecar already existed and force was not set. The
+        (potentially slow) chunk scan runs in a worker thread so the event loop
+        keeps serving zarr requests. Like /open, reachable only through the
+        authenticated Jupyter proxy; runs as the invoking user.
+        """
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload or {}
+        path = payload.get("path", "")
+        if not path:
+            raise HTTPException(400, "Missing 'path'.")
+        h5_path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(h5_path):
+            raise HTTPException(404, f"HDF5 file not found: {path}")
+        stem = h5_path[:-3] if h5_path.endswith(".h5") else h5_path
+        sidecar_path = stem + ".zr.parquet"
+        if os.path.exists(sidecar_path) and not payload.get("force"):
+            return {"sidecar": sidecar_path, "created": False}
+        data_path = payload.get("data_path") or "exchange/data"
+        try:
+            await anyio.to_thread.run_sync(_build_sidecar, h5_path, sidecar_path, data_path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            print(f"[server] ERROR generating sidecar for {h5_path}: {exc}", flush=True)
+            traceback.print_exc()
+            raise HTTPException(500, f"Sidecar generation failed: {exc}")
+        return {"sidecar": sidecar_path, "created": True}
 
     @app.get("/{full_path:path}")
     def read_chunk(full_path: str) -> Response:

@@ -1,9 +1,10 @@
-"""hdf5-zarr-open — register a sidecar with a running hdf5-zarr-serve and print
-the ready-to-use zarr URL.
+"""hdf5-zarr-open — register a sidecar or HDF5 file with a running
+hdf5-zarr-serve and print the ready-to-use zarr URL.
 
-    hdf5-zarr-open /abs/path/scan.zr.parquet --token mytoken
+    hdf5-zarr-open /abs/path/scan.zr.parquet --token mytoken   # sidecar
+    hdf5-zarr-open /abs/path/scan_recon.h5   --token mytoken   # direct, no sidecar
 
-It POSTs to the server's /open, then prints the full zarr URL. 
+It POSTs to the server's /open, then prints the full zarr URL.
 Defaults to the local server on port 8000.
 """
 import argparse
@@ -16,9 +17,9 @@ import urllib.request
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="Open a .zr.parquet sidecar on a running hdf5-zarr-serve and print its zarr URL.",
+        description="Open a .zr.parquet sidecar or .h5 file on a running hdf5-zarr-serve and print its zarr URL.",
     )
-    p.add_argument("path", help="Absolute path to the .zr.parquet sidecar.")
+    p.add_argument("path", help="Absolute path to a .zr.parquet sidecar or an HDF5 file (served directly, no sidecar).")
     p.add_argument("--server", default="http://localhost:8000", help="hdf5-zarr-serve base URL (default: http://localhost:8000).")
     p.add_argument("--token", default=os.environ.get("ZARR_TOKEN", ""), help="Server token (also read from $ZARR_TOKEN).")
     a = p.parse_args()

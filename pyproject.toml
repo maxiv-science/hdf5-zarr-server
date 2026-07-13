@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdf5-zarr-serve"
-version = "0.1.0"
+version = "0.2.0"
 description = "Serve HDF5 CT reconstruction pyramids as OME-Zarr over HTTP (no data copy)"
 readme = "README.md"
 license = { text = "MIT" }

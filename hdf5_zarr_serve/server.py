@@ -333,14 +333,7 @@ def create_app(
         host = request.headers.get("host", "")
         full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
         print(f"[server] opened {os.path.basename(path)}: {full}", flush=True)
-        # viewer_query: deployment-set extra query params for the viewer URL
-        # (e.g. HDF5_ZARR_VIEWER_QUERY="conc=32"). The labextension appends it
-        # verbatim; the viewer ignores params it doesn't know.
-        return {
-            "handle": handle,
-            "scan_url": scan_url,
-            "viewer_query": os.environ.get("HDF5_ZARR_VIEWER_QUERY", ""),
-        }
+        return {"handle": handle, "scan_url": scan_url}
 
     @app.post("/sidecar")
     async def generate_sidecar(request: Request) -> dict:

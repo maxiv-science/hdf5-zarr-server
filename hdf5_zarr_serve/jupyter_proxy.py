@@ -6,6 +6,7 @@ entry points (see pyproject.toml). Inside a JupyterHub session they appear at:
   /user/<name>/zarr/             -> hdf5-zarr-serve, OME-Zarr over HTTP
   /user/<name>/volume-explorer/  -> the QIM volume-explorer static web app
   /user/<name>/neuroglancer/     -> the neuroglancer static client
+  /user/<name>/itk-vtk-viewer/   -> the ITK/VTK Viewer web app
 
 "Opening" a dataset is just building a viewer URL that points at the zarr
 server (a labextension or the launcher does this).
@@ -91,28 +92,24 @@ def setup_volume_explorer():
 
 
 def _neuroglancer_dist() -> str:
-    """Locate the neuroglancer static client (the dir containing index.html).
+    """Locate the neuroglancer standalone static client (dir with index.html).
 
     Order:
-    1: $NEUROGLANCER_DIST (explicit override)
-    2: the `neuroglancer` pip package's bundled prebuilt client (the normal
-       case — its wheel ships the compiled app under static/client, with
-       relative asset paths so it works under the proxy prefix unchanged).
+    1: $NEUROGLANCER_DIST (explicit override; the image build sets it)
+    2: the in-image bake path (`npm run build` of google/neuroglancer -> dist/client)
+
+    NOT a fallback: the client bundled in the `neuroglancer` pip wheel. 
+    That is the *python-integration* build (main_python.ts) — it expects
+    the `neuroglancer.Viewer()` websocket server and a /v/<token>/ URL.
     """
-    candidates = [os.environ.get("NEUROGLANCER_DIST", "")]
-    try:
-        import neuroglancer
-
-        candidates.append(
-            os.path.join(os.path.dirname(os.path.abspath(neuroglancer.__file__)), "static", "client")
-        )
-    except Exception:
-        pass
-
+    candidates = [
+        os.environ.get("NEUROGLANCER_DIST", ""),
+        "/opt/neuroglancer/dist/client",
+    ]
     for c in candidates:
         if c and os.path.isfile(os.path.join(c, "index.html")):
             return c
-    return os.environ.get("NEUROGLANCER_DIST") or "/opt/neuroglancer/static/client"
+    return os.environ.get("NEUROGLANCER_DIST") or "/opt/neuroglancer/dist/client"
 
 
 def setup_neuroglancer():
@@ -139,3 +136,24 @@ def setup_neuroglancer():
     if icon:
         entry["launcher_entry"]["icon_path"] = icon
     return entry
+
+
+def setup_itk_vtk_viewer():
+    """Run the ITK/VTK Viewer web app via its npm CLI.
+
+    The CLI serves the progressive web app and accepts a ``?fileToLoad=<url>``
+    query parameter for file-like datasets. We expose it as a launcher app first;
+    dataset-specific right-click integration should be added only after verifying
+    the target format is supported by the viewer.
+    """
+    return {
+        "command": [
+            "itk-vtk-viewer",
+            "--port", "{port}",
+            "--server-only",
+        ],
+        "timeout": 30,
+        "new_browser_tab": False,
+        "launcher_entry": {"enabled": True, "title": "ITK/VTK Viewer"},
+    }
+

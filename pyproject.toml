@@ -50,6 +50,7 @@ zarr-session      = "hdf5_zarr_serve.session:main"
 zarr            = "hdf5_zarr_serve.jupyter_proxy:setup_zarr"
 volume-explorer = "hdf5_zarr_serve.jupyter_proxy:setup_volume_explorer"
 neuroglancer    = "hdf5_zarr_serve.jupyter_proxy:setup_neuroglancer"
+itk-vtk-viewer  = "hdf5_zarr_serve.jupyter_proxy:setup_itk_vtk_viewer"
 
 [project.urls]
 Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"

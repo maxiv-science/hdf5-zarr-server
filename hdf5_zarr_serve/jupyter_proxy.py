@@ -1,21 +1,26 @@
-"""jupyter-server-proxy registration for hdf5-zarr-serve + volume-explorer.
+"""jupyter-server-proxy registration for hdf5-zarr-serve + viewers.
 
-Two independent proxied apps, exposed via the ``jupyter_serverproxy_servers``
+Independent proxied apps, exposed via the ``jupyter_serverproxy_servers``
 entry points (see pyproject.toml). Inside a JupyterHub session they appear at:
 
   /user/<name>/zarr/             -> hdf5-zarr-serve, OME-Zarr over HTTP
   /user/<name>/volume-explorer/  -> the QIM volume-explorer static web app
+  /user/<name>/neuroglancer/     -> the neuroglancer static client
 
-"Opening" a dataset is just building a volume-explorer URL whose ``?src`` points
-at the zarr server (a labextension or the launcher does this); no per-file server.
+"Opening" a dataset is just building a viewer URL that points at the zarr
+server (a labextension or the launcher does this).
 """
 import os
 import sys
 
 
-def _icon_path() -> str:
-    candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zarr-icon.svg")
+def _pkg_icon(name: str) -> str:
+    candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     return candidate if os.path.exists(candidate) else ""
+
+
+def _icon_path() -> str:
+    return _pkg_icon("zarr-icon.svg")
 
 
 def setup_zarr():
@@ -79,7 +84,58 @@ def setup_volume_explorer():
         "new_browser_tab": False,
         "launcher_entry": {"enabled": True, "title": "Volume Explorer"},
     }
-    icon = _icon_path()
+    icon = _pkg_icon("volume-explorer-icon.svg") or _icon_path()
+    if icon:
+        entry["launcher_entry"]["icon_path"] = icon
+    return entry
+
+
+def _neuroglancer_dist() -> str:
+    """Locate the neuroglancer static client (the dir containing index.html).
+
+    Order:
+    1: $NEUROGLANCER_DIST (explicit override)
+    2: the `neuroglancer` pip package's bundled prebuilt client (the normal
+       case — its wheel ships the compiled app under static/client, with
+       relative asset paths so it works under the proxy prefix unchanged).
+    """
+    candidates = [os.environ.get("NEUROGLANCER_DIST", "")]
+    try:
+        import neuroglancer
+
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(neuroglancer.__file__)), "static", "client")
+        )
+    except Exception:
+        pass
+
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "index.html")):
+            return c
+    return os.environ.get("NEUROGLANCER_DIST") or "/opt/neuroglancer/static/client"
+
+
+def setup_neuroglancer():
+    """Serve the neuroglancer static client over HTTP.
+
+    Pure static app: all state (data source, camera, shader) lives in the
+    ``#!<url-encoded json>`` URL fragment, so no server-side viewer process is
+    needed — the labextension builds a fragment whose image layer source is
+    ``zarr://<the session's /zarr/ URL>`` (same-origin, so the Hub auth cookie
+    flows with every chunk fetch).
+    """
+    dist = _neuroglancer_dist()
+    entry = {
+        "command": [
+            sys.executable, "-m", "http.server", "{port}",
+            "--bind", "127.0.0.1",
+            "--directory", dist,
+        ],
+        "timeout": 30,
+        "new_browser_tab": False,
+        "launcher_entry": {"enabled": True, "title": "Neuroglancer"},
+    }
+    icon = _pkg_icon("neuroglancer-icon.svg")
     if icon:
         entry["launcher_entry"]["icon_path"] = icon
     return entry

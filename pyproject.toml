@@ -49,6 +49,7 @@ zarr-session      = "hdf5_zarr_serve.session:main"
 [project.entry-points.jupyter_serverproxy_servers]
 zarr            = "hdf5_zarr_serve.jupyter_proxy:setup_zarr"
 volume-explorer = "hdf5_zarr_serve.jupyter_proxy:setup_volume_explorer"
+neuroglancer    = "hdf5_zarr_serve.jupyter_proxy:setup_neuroglancer"
 
 [project.urls]
 Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"
@@ -57,7 +58,7 @@ Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"
 include = ["hdf5_zarr_serve*"]
 
 [tool.setuptools.package-data]
-hdf5_zarr_serve = ["defaults.yaml"]
+hdf5_zarr_serve = ["defaults.yaml", "*.svg"]
 
 [tool.ruff]
 line-length = 100

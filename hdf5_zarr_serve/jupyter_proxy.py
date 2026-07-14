@@ -141,10 +141,14 @@ def setup_neuroglancer():
 def setup_itk_vtk_viewer():
     """Run the ITK/VTK Viewer web app via its npm CLI.
 
-    The CLI serves the progressive web app and accepts a ``?fileToLoad=<url>``
-    query parameter for file-like datasets. We expose it as a launcher app first;
-    dataset-specific right-click integration should be added only after verifying
-    the target format is supported by the viewer.
+    The CLI's express server serves the app at the port root (main bundle is a
+    relative src, so it works behind the proxy prefix) plus the process cwd at
+    ``/data/``. The labextension's right-click command opens
+    ``/itk-vtk-viewer/?image=<zarr-url>`` — the app loads remote OME-Zarr via
+    its ``image`` query parameter.
+
+    itk-vtk-viewer switches to ImJoy-plugin mode inside any iframe (window.self !== window.top) 
+    and ignores URL params, hence open in new_browser_tab.
     """
     return {
         "command": [
@@ -153,7 +157,7 @@ def setup_itk_vtk_viewer():
             "--server-only",
         ],
         "timeout": 30,
-        "new_browser_tab": False,
+        "new_browser_tab": True,
         "launcher_entry": {"enabled": True, "title": "ITK/VTK Viewer"},
     }
 

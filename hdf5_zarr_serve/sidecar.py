@@ -332,9 +332,9 @@ def _hdf5_compressor(ds) -> Optional[dict]:
             cname_i = cd_values[6] if len(cd_values) > 6 else 1
             cname = _BLOSC_CNAMES[cname_i] if cname_i < len(_BLOSC_CNAMES) else "lz4"
             return {"id": "blosc", "cname": cname, "clevel": int(clevel), "shuffle": int(shuffle), "blocksize": 0}
-        if fid == 1:  # GZIP/DEFLATE
+        if fid == 1:
             level = cd_values[0] if cd_values else 4
-            return {"id": "gzip", "level": int(level)}
+            return {"id": "zlib", "level": int(level)}
     return None
 
 
@@ -366,24 +366,45 @@ def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
     return out
 
 
-def _h5_chunk_refs(fpath: str, dset_name: str) -> dict:
+def _h5_chunk_refs(fpath: str, dset_name: str, compressor: Optional[dict] = None) -> dict:
     """Enumerate a chunked dataset's stored chunks via h5py's B-tree walk.
 
     {(cz, cy, cx): [abs_path, byte_offset, nbytes]}. Uses chunk_iter (µs/chunk)
-    rather than a full kerchunk translate (ms/chunk). Assumes uncompressed or
-    self-describing chunks (byte offsets/sizes are what the viewer needs).
+    rather than a full kerchunk translate (ms/chunk). Chunk bytes are served
+    verbatim, so they must match the codec advertised in .zarray — with one
+    exception handled here: HDF5 compression filters can be optional, storing
+    an incompressible chunk raw with a nonzero per-chunk filter_mask. Zarr has
+    no per-chunk codec, so such chunks are re-encoded with `compressor` at
+    generation time and returned as inline bytes instead of a file ref.
     """
     abspath = os.path.abspath(fpath)
     refs: dict = {}
+    masked: list = []
     with h5py.File(fpath, "r") as f:
         ds = f[dset_name]
         cz, cy, cx = ds.chunks
 
         def _cb(info):
             o = info.chunk_offset
-            refs[(o[0] // cz, o[1] // cy, o[2] // cx)] = [abspath, int(info.byte_offset), int(info.size)]
+            coord = (o[0] // cz, o[1] // cy, o[2] // cx)
+            if info.filter_mask and compressor is not None:
+                masked.append((coord, int(info.byte_offset), int(info.size)))
+            else:
+                refs[coord] = [abspath, int(info.byte_offset), int(info.size)]
 
         ds.id.chunk_iter(_cb)
+
+        if masked:
+            import numcodecs
+            codec = numcodecs.get_codec(compressor)
+            with open(fpath, "rb") as rawf:
+                for coord, offset, size in masked:
+                    rawf.seek(offset)
+                    refs[coord] = bytes(codec.encode(rawf.read(size)))
+            print(
+                f"[sidecar] {os.path.basename(fpath)}:{dset_name}: normalized "
+                f"{len(masked)} filter-skipped chunk(s) (re-encoded inline)"
+            )
     return refs
 
 
@@ -420,7 +441,7 @@ def _scan_vds_level(recon_file: str, ds_key: str, level_idx: int) -> dict:
     n_refs = 0
     for z_start, fpath, dset_name in sources:
         z_chunk_offset = z_start // chunk_z
-        for (cz, cy, cx), ref in _h5_chunk_refs(fpath, dset_name).items():
+        for (cz, cy, cx), ref in _h5_chunk_refs(fpath, dset_name, compressor).items():
             out[f"{level_idx}/{cz + z_chunk_offset}.{cy}.{cx}"] = ref
             n_refs += 1
     print(f"[sidecar] level {level_idx}: {len(sources)} subfile(s) shape={global_shape} → {n_refs} refs")
@@ -522,7 +543,11 @@ def _write_refs_parquet(refs: dict, output_path: str, source_files: Optional[lis
         if isinstance(val, list):
             rows.append({"key": key, "path": val[0], "offset": int(val[1]), "length": int(val[2]), "raw": None})
         else:
-            rows.append({"key": key, "path": None, "offset": None, "length": None, "raw": str(val)})
+            # raw column is uniformly bytes (a str/bytes mix breaks pyarrow type
+            # inference): inline metadata is utf-8 text, and filter-mask-normalized
+            # chunks are already bytes. ParquetMapper serves bytes verbatim.
+            raw = val if isinstance(val, bytes) else str(val).encode("utf-8")
+            rows.append({"key": key, "path": None, "offset": None, "length": None, "raw": raw})
 
     df = pd.DataFrame(rows, columns=["key", "path", "offset", "length", "raw"])
     df["path"] = df["path"].astype("category")

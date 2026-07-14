@@ -64,15 +64,17 @@ def _read_json_attr(h5_path: str, attr: str):
 class _Level:
     """One pyramid level: zarr metadata + the physical-subfile lookup table."""
 
-    __slots__ = ("ds_key", "zarray_json", "chunk_shape", "z_starts", "sources")
+    __slots__ = ("ds_key", "zarray_json", "chunk_shape", "z_starts", "sources", "compressor")
 
     def __init__(self, ds_key: str, zarray_json: str, chunk_shape: tuple,
-                 z_starts: list[int], sources: list[tuple[int, str, str]]):
+                 z_starts: list[int], sources: list[tuple[int, str, str]],
+                 compressor: Optional[dict] = None):
         self.ds_key = ds_key
         self.zarray_json = zarray_json
         self.chunk_shape = chunk_shape
         self.z_starts = z_starts    # sorted global z element offsets, for bisect
         self.sources = sources      # [(z_start, abs_path, dset_name), ...] same order
+        self.compressor = compressor  # numcodecs dict advertised in .zarray, or None
 
 
 def _read_embedded_multiscales(h5_path: str) -> Optional[list]:
@@ -209,6 +211,7 @@ def _build_level(h5_path: str, ds_key: str) -> _Level:
         chunk_shape=tuple(chunk_shape),
         z_starts=[s[0] for s in sources],
         sources=sources,
+        compressor=compressor,
     )
 
 
@@ -241,7 +244,8 @@ class LazyHdf5Mapper:
         self._dsets: dict[tuple[str, str], h5py.Dataset] = {}
         self._fds: dict[str, int] = {}
         self._h5_lock = threading.Lock()
-        self._offset_cache: dict[str, tuple[str, int, int]] = {}
+        self._offset_cache: dict[str, tuple[str, int, int, int]] = {}
+        self._codec_cache: dict[str, object] = {}  # per-level numcodecs codec (filter-mask normalization)
 
         for idx, level in enumerate(self._levels):
             za = json.loads(level.zarray_json)
@@ -254,8 +258,9 @@ class LazyHdf5Mapper:
 
     # ── chunk resolution ─────────────────────────────────────────────────────
 
-    def _resolve(self, key: str) -> tuple[str, int, int]:
-        """Map 'level/cz.cy.cx' → (abs_path, byte_offset, length) via one B-tree probe."""
+    def _resolve(self, key: str) -> tuple[str, int, int, int]:
+        """Map 'level/cz.cy.cx' → (abs_path, byte_offset, length, filter_mask)
+        via one B-tree probe."""
         cached = self._offset_cache.get(key)
         if cached is not None:
             return cached
@@ -290,7 +295,7 @@ class LazyHdf5Mapper:
 
         if info is None or info.byte_offset is None:
             raise KeyError(key)  # unallocated chunk → zarr client uses fill_value
-        resolved = (fpath, int(info.byte_offset), int(info.size))
+        resolved = (fpath, int(info.byte_offset), int(info.size), int(info.filter_mask))
         self._offset_cache[key] = resolved
         return resolved
 
@@ -306,8 +311,30 @@ class LazyHdf5Mapper:
         meta = self._meta.get(key)
         if meta is not None:
             return meta
-        path, offset, length = self._resolve(key)
-        return os.pread(self._get_fd(path), length, offset)
+        path, offset, length, filter_mask = self._resolve(key)
+        data = os.pread(self._get_fd(path), length, offset)
+        if filter_mask:
+            data = self._normalize(key, data)
+        return data
+
+    def _normalize(self, key: str, data: bytes) -> bytes:
+        """Re-encode a filter-skipped chunk so the wire matches the .zarray codec.
+
+        HDF5 compression filters can be optional: a chunk that didn't compress is 
+        stored raw with a nonzero per-chunk filter_mask. Zarr has no per-chunk
+        codec concept, so serving those bytes as-is makes the client's decoder
+        fail. Compress them here instead. (Our _hdf5_compressor only maps single-filter 
+        pipelines — blosc or gzip — so any nonzero mask means "the one compressor was skipped".)
+        """
+        level = self._levels[int(key.partition("/")[0])]
+        if level.compressor is None:
+            return data
+        codec = self._codec_cache.get(level.ds_key)
+        if codec is None:
+            import numcodecs
+            codec = numcodecs.get_codec(level.compressor)
+            self._codec_cache[level.ds_key] = codec
+        return bytes(codec.encode(data))
 
     def close(self) -> None:
         with self._h5_lock:

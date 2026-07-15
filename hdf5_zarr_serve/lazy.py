@@ -6,16 +6,16 @@ via ``get_chunk_info_by_coord``. Opening is therefore instant regardless of
 file size; the first request for each chunk pays one cheap index lookup,
 cached thereafter.
 
-Metadata resolution order:
-  1. Embedded OME-NGFF attributes on the HDF5 root group:
-       multiscales — JSON string, the standard OME-NGFF v0.4 block whose
-                     dataset "path" entries are HDF5 dataset paths
-                     (e.g. "exchange/data", "exchange/data_02"); voxel size is
-                     encoded in its coordinateTransformations
-       omero       — JSON string, OME-NGFF display metadata (channel window);
-                     copied verbatim into the served .zattrs when present
-  2. Auto-detection via the config heuristics
-     (hdf5.data_paths / hdf5.pixel_size_sources in defaults.yaml).
+Pyramid structure and voxel size are auto-detected via the config heuristics
+(hdf5.data_paths / hdf5.pixel_size_sources in defaults.yaml): the main 3-D
+dataset plus its <data_path>_NN siblings, with pixel size read from common
+HDF5 attribute/dataset conventions.
+
+A candidate level with no chunk index (contiguous, not virtual — common in
+files that predate a chunked-output pipeline, e.g. an unchunked legacy
+full-res `exchange/data` with only its downscales chunked) is silently
+skipped: the remaining chunked levels still form a usable pyramid. Only
+raises if every candidate level is contiguous.
 
 Works for plain chunked HDF5 files and for VDS pyramids (the reconblazer
 recon.h5 layout, any nesting depth) — VDS levels are stitched by mapping each
@@ -42,23 +42,6 @@ from .h5meta import (
     resolve_pixel_size,
 )
 
-_MULTISCALES_ATTR = "multiscales"
-_OMERO_ATTR = "omero"
-
-
-def _read_json_attr(h5_path: str, attr: str):
-    """Parse a JSON-string root attribute; None when absent."""
-    with h5py.File(h5_path, "r") as f:
-        raw = f.attrs.get(attr)
-    if raw is None:
-        return None
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Malformed {attr!r} root attribute in {h5_path}: {exc}")
-
 
 class _Level:
     """One pyramid level: zarr metadata + the physical-subfile lookup table."""
@@ -76,51 +59,40 @@ class _Level:
         self.compressor = compressor  # numcodecs dict advertised in .zarray, or None
 
 
-def _read_embedded_multiscales(h5_path: str) -> Optional[list]:
-    """Return the parsed multiscales list from the root attribute, or None."""
-    parsed = _read_json_attr(h5_path, _MULTISCALES_ATTR)
-    if parsed is None:
-        return None
-    if not isinstance(parsed, list) or not parsed or "datasets" not in parsed[0]:
-        raise ValueError(f"'multiscales' root attribute in {h5_path} is not an OME-NGFF multiscales list")
-    return parsed
+def _is_contiguous(h5_path: str, ds_key: str) -> bool:
+    """A level is unservable (no chunk index) if its dataset — or, for a VDS
+    pyramid, every one of its physical subfile leaves — is stored contiguous."""
+    with h5py.File(h5_path, "r") as f:
+        ds = f[ds_key]
+        if ds.chunks is not None:
+            return False
+        if not ds.is_virtual:
+            return True  # contiguous, not virtual: definitely unservable
+    # VDS: only unservable if ALL physical leaves are contiguous.
+    return all(
+        h5py.File(p, "r")[d].chunks is None
+        for _, p, d in _physical_sources(h5_path, ds_key)
+    )
 
 
 def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tuple[list, dict]:
-    """Return ([(ds_key, scale_um), ...] ascending, served_zattrs_dict).
+    """Return ([ds_key, ...] ascending, served_zattrs_dict).
 
-    Prefers the embedded multiscales attribute; falls back to the
-    naming convention (<data_path>_NN siblings) with auto-detected pixel size.
+    Pyramid levels come from the naming convention (<data_path>_NN siblings);
+    voxel size from auto-detected pixel-size heuristics. Contiguous levels
+    (no chunk index — common in files predating chunked-output pipelines,
+    e.g. a legacy unchunked full-res `exchange/data` with only its downscales
+    chunked) are silently dropped: the surviving levels still form a usable
+    pyramid, and the .zattrs path indices are renumbered to stay contiguous.
     """
-    embedded = _read_embedded_multiscales(h5_path)
-    if embedded is not None:
-        entries = embedded[0]["datasets"]
-        levels = []
-        with h5py.File(h5_path, "r") as f:
-            for entry in entries:
-                ds_key = entry["path"]
-                if ds_key not in f:
-                    raise ValueError(
-                        f"multiscales attribute references missing dataset {ds_key!r} in {h5_path}"
-                    )
-                levels.append(ds_key)
-        # Served .zattrs: same block with HDF5 paths remapped to level indices.
-        served = json.loads(json.dumps(embedded))  # deep copy
-        for idx, entry in enumerate(served[0]["datasets"]):
-            entry["path"] = str(idx)
-        print(f"[lazy] using embedded multiscales attribute ({len(levels)} levels)", flush=True)
-        return levels, {"multiscales": served}
-
-    # Fallback: naming convention + pixel-size heuristics.
     if data_path is None:
         data_path = find_data_path(h5_path, config["hdf5"]["data_paths"])
         print(f"[lazy] auto-detected data_path: {data_path}", flush=True)
     pixel_size = resolve_pixel_size(h5_path, None, config)
     if pixel_size is None:
         raise ValueError(
-            "Could not determine pixel size: no 'multiscales' root attribute in the "
-            "HDF5 file, and no config pixel_size_sources entry matched. Embed the "
-            "metadata or extend hdf5.pixel_size_sources in the config."
+            "Could not determine pixel size: no config pixel_size_sources entry "
+            "matched this HDF5 file. Extend hdf5.pixel_size_sources in the config."
         )
 
     group_path = os.path.dirname(data_path)
@@ -139,8 +111,24 @@ def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tu
                 factors.append((factor, f"{group_path}/{k}" if group_path else k))
     factors.sort()
 
+    usable = [(factor, ds_key) for factor, ds_key in factors if not _is_contiguous(h5_path, ds_key)]
+    if len(usable) < len(factors):
+        usable_keys = {ds_key for _, ds_key in usable}
+        skipped = [ds_key for _, ds_key in factors if ds_key not in usable_keys]
+        print(
+            f"[lazy] skipping contiguous (unchunked) level(s), no chunk index to serve: "
+            f"{', '.join(skipped)}",
+            flush=True,
+        )
+    if not usable:
+        raise ValueError(
+            f"No servable (chunked) pyramid level found in {h5_path} — every "
+            f"candidate dataset ({', '.join(ds_key for _, ds_key in factors)}) is "
+            "contiguous. Rechunk at least one level."
+        )
+
     pixel_um = pixel_size * 1e6
-    levels = [ds_key for _, ds_key in factors]
+    levels = [ds_key for _, ds_key in usable]
     zattrs = {
         "multiscales": [
             {
@@ -157,7 +145,7 @@ def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tu
                             {"type": "scale", "scale": [pixel_um * factor] * 3},
                         ],
                     }
-                    for idx, (factor, _) in enumerate(factors)
+                    for idx, (factor, _) in enumerate(usable)
                 ],
             }
         ]
@@ -224,9 +212,6 @@ class LazyHdf5Mapper:
         self._h5_path = os.path.abspath(h5_path)
 
         level_keys, zattrs = _discover_levels(self._h5_path, data_path, config)
-        omero = _read_json_attr(self._h5_path, _OMERO_ATTR)
-        if omero is not None:
-            zattrs["omero"] = omero
         self._levels: list[_Level] = [_build_level(self._h5_path, k) for k in level_keys]
 
         self._meta: dict[str, bytes] = {
@@ -350,18 +335,3 @@ class LazyHdf5Mapper:
                 except OSError:
                     pass
             self._fds.clear()
-
-
-def annotate_hdf5(h5_path: str, multiscales: list, omero: Optional[dict] = None) -> None:
-    """Write the OME-NGFF metadata attributes onto an HDF5 file's root group.
-
-    ``multiscales`` is the OME-NGFF v0.4 list whose dataset paths are HDF5
-    dataset paths (voxel size lives in its coordinateTransformations).
-    ``omero`` is the optional OME-NGFF display-metadata dict (channel window).
-    Both are stored as JSON string attributes so writers and the
-    lazy mapper can copy them verbatim.
-    """
-    with h5py.File(h5_path, "r+") as f:
-        f.attrs[_MULTISCALES_ATTR] = json.dumps(multiscales)
-        if omero is not None:
-            f.attrs[_OMERO_ATTR] = json.dumps(omero)

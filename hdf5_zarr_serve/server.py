@@ -10,8 +10,8 @@ path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
 Chunk byte offsets are resolved on demand from the HDF5 chunk index (one
 B-tree probe per chunk, cached) — nothing is pre-generated or copied.
-Pyramid/pixel-size metadata comes from the embedded ``multiscales`` root
-attribute when present, else from the config auto-detection heuristics.
+Pyramid structure and pixel size are auto-detected from the HDF5 layout and
+config heuristics (see hdf5_zarr_serve.lazy).
 
 
 Deployment

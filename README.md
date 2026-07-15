@@ -4,59 +4,15 @@ Serve HDF5 CT reconstruction pyramids as [OME-Zarr](https://ngff.openmicroscopy.
 
 CT pipelines produce large HDF5 reconstruction datasets, though many 3-D viewers expect local [OME-Zarr](https://ngff.openmicroscopy.org/) stores or over HTTP.
 
-`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v2 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets are resolved on demand from the HDF5 chunk index (one B-tree probe per chunk, cached), so opening is instant at any file size.
+`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v2 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets are resolved on demand from the HDF5 chunk index (one B-tree probe per chunk, cached).
 
 For this to work effectively the HDF5 data must be chunked/tiled efficiently for 3D rendering (we currently use blocks of [128, 128, 128] at uint16 ~ 4 MB) and have pyramidal form (i.e. downscale levels).
 
 Compression is supported however make sure to use a codec that browser Zarr clients can decode (we use blosc-zstd; the standalone HDF5 bitshuffle filter is not browser-decodable).
 
-## Metadata Requirements
 
-In the root `_recon.h5` file
+The server derives the OME-NGFF pyramid description on the fly using various conventions (Tomopy, DXChange, ReconBlazer supported), the only requirements are a chunked 3-D dataset (`exchange/data`) with `<data_path>_NN` downscale datasets and a pixel size somewhere the server can find.
 
-**`multiscales`** (JSON, OME-NGFF v0.4)
-
-This is the standard description of a resolution pyramid and what lets Zarr tools interpret the file. It handles the
-axes and list the pyramid levels, each with a scale transform:
-
-```json
-{"version": "0.4",
- "axes": [{"name": "z", "type": "space", "unit": "micrometer"}, ... y, x ...],
- "datasets": [
-   {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [0.65, 0.65, 0.65]}]},
-   {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [1.3, 1.3, 1.3]}]},
-   ...]}
-```
-
-The scale values are each pyramid level's physical voxel size - we use the effective detector pixel size and scale it down by the level's downscale factor.
-
-**`omera`** OPTIONAL (JSON, NGFF display metadata)
-
-Default viewer rendering settings; for our single-channel reconstruction, this primarily defines the initial contrast window. Optional since many viewers do not support this.
-
-```JSON
-{
-  "channels": [
-    {
-      "active": true,
-      "color": "FFFFFF",
-      "label": "scan-0470_dxchange_recon",
-      "window": {
-        "min": 0.0,
-        "max": 65535.0,
-        "start": 0.0,
-        "end": 52019.0
-      }
-    }
-  ],
-  "rdefs": {
-    "model": "greyscale"
-  }
-}
-```
-
-`window.start/end` as the data min/max of the coarsest pyramid level
-`window.min/max` as the dtype bounds
 
 ## Quick start
 
@@ -84,8 +40,7 @@ hdf5-zarr-open /data/scan-0470/scan-0470_dxchange_recon.h5 --token mytoken
 # http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
 ```
 
-The pyramid structure and voxel size are read from an embedded `multiscales` root attribute when present 
-(see `hdf5_zarr_serve.lazy.annotate_hdf5`), falling back to the config auto-detection heuristics (set in `defaults.yaml`).
+The pyramid structure and voxel size are auto-detected from the file's own layout and config heuristics (set in `defaults.yaml`).
 
 The server logs `[server] opened scan-0470_dxchange_recon.h5: <url>` so you can grab the URL there too.
 
@@ -121,23 +76,6 @@ zarr2://http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
 [Jupyterlab extension](https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-viewer-jupyterlab).
 The viewers themselves are served via jupyter-server-proxy entries registered by this package 
 (install `volume-explorer-serve` for the volume-explorer app; see `hdf5_zarr_serve/jupyter_proxy.py`).
-
-## Supported HDF5 layouts
-
-Everything is resolved from the **single `.h5` file** you open. Its pyramid
-levels are found either from an embedded `multiscales` root attribute (which
-lists the level dataset paths directly), or by the naming convention: the main
-3-D dataset plus `<data_path>_NN` sibling datasets in the same group
-(`exchange/data`, `exchange/data_02`, `exchange/data_04`, …). Those levels may
-live inside the one file, or be virtual datasets (VDS) that link out to
-physical subfiles — either way the server stitches them, at any nesting depth
-(the reconblazer `recon.h5` layout).
-
-| Requirement | Notes |
-|-------------|-------|
-| Datasets are **chunked** | Required — the server serves the stored HDF5 chunks as zarr chunks. Contiguous (unchunked) datasets have no chunk index to serve and are rejected; you must **re-save them chunked** (the server never rewrites your data). |
-| 3-D volume dataset | Auto-detected from common paths (`exchange/data`, …), else the largest 3-D dataset; override with `hdf5.data_paths` in the config. |
-| Pixel size | From the embedded `multiscales` attribute, else auto-read from HDF5 attributes via `hdf5.pixel_size_sources`. |
 
 ---
 

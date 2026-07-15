@@ -1,10 +1,8 @@
 """zarr-session — launch hdf5-zarr-serve for a JupyterHub session.
 
 jupyter-server-proxy runs this as the managed process for the zarr server entry.
-It starts ``hdf5-zarr-serve`` on a UID-derived port with a per-session token
-(minted here, not pasted). The token is internal — volume-explorer URLs include
-it, but the user never types it. Sidecars are opened at runtime by path via
-``POST /open``.
+It starts ``hdf5-zarr-serve`` on a UID-derived port with a per-session token. 
+HDF5 files are opened at runtime by path via ``POST /open``.
 
 Run standalone for debugging:
     zarr-session --port 8200
@@ -37,8 +35,8 @@ def main() -> int:
         env["ZARR_TOKEN"] = secrets.token_urlsafe(16)
 
     proc = subprocess.Popen(
-        # Sidecars are opened by path at runtime via POST /open (e.g. the
-        # right-click "Open in Volume Explorer" action). 0.0.0.0 so the in-session
+        # HDF5 files are opened by path at runtime via POST /open (e.g. the
+        # right-click "open in viewer" action). 0.0.0.0 so the in-session
         # Jupyter Server proxy can reach it.
         ["hdf5-zarr-serve", "--host", "0.0.0.0", "--port", str(a.port)],
         env=env,

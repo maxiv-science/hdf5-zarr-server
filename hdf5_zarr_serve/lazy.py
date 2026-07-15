@@ -1,11 +1,10 @@
-"""Serve an HDF5 reconstruction directly as Zarr — no sidecar required.
+"""Serve an HDF5 reconstruction directly as Zarr — no pre-built index required.
 
-``LazyHdf5Mapper`` presents the same dict-like interface as the Parquet mapper
-in server.py (zarr key -> bytes) but resolves chunk byte offsets on demand from
-the HDF5 chunk index: one B-tree probe per chunk via
-``get_chunk_info_by_coord`` instead of the full-file walk a sidecar needs at
-generation time. Opening is therefore instant regardless of file size; the
-first request for each chunk pays one cheap index lookup, cached thereafter.
+``LazyHdf5Mapper`` is a dict-like map (zarr key -> bytes) that resolves chunk
+byte offsets on demand from the HDF5 chunk index: one B-tree probe per chunk
+via ``get_chunk_info_by_coord``. Opening is therefore instant regardless of
+file size; the first request for each chunk pays one cheap index lookup,
+cached thereafter.
 
 Metadata resolution order:
   1. Embedded OME-NGFF attributes on the HDF5 root group:
@@ -15,8 +14,8 @@ Metadata resolution order:
                      encoded in its coordinateTransformations
        omero       — JSON string, OME-NGFF display metadata (channel window);
                      copied verbatim into the served .zattrs when present
-  2. Auto-detection via the same config heuristics the sidecar generator uses
-     (sidecar.data_paths / sidecar.pixel_size_sources in defaults.yaml).
+  2. Auto-detection via the config heuristics
+     (hdf5.data_paths / hdf5.pixel_size_sources in defaults.yaml).
 
 Works for plain chunked HDF5 files and for VDS pyramids (the reconblazer
 recon.h5 layout, any nesting depth) — VDS levels are stitched by mapping each
@@ -35,7 +34,7 @@ import h5py
 import numpy as np
 
 from .config import load_config
-from .sidecar import (
+from .h5meta import (
     _downscale_factor_from_key,
     _hdf5_compressor,
     _physical_sources,
@@ -90,7 +89,7 @@ def _read_embedded_multiscales(h5_path: str) -> Optional[list]:
 def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tuple[list, dict]:
     """Return ([(ds_key, scale_um), ...] ascending, served_zattrs_dict).
 
-    Prefers the embedded multiscales attribute; falls back to the sidecar
+    Prefers the embedded multiscales attribute; falls back to the
     naming convention (<data_path>_NN siblings) with auto-detected pixel size.
     """
     embedded = _read_embedded_multiscales(h5_path)
@@ -112,16 +111,16 @@ def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tu
         print(f"[lazy] using embedded multiscales attribute ({len(levels)} levels)", flush=True)
         return levels, {"multiscales": served}
 
-    # Fallback: naming convention + pixel-size heuristics (same as the sidecar).
+    # Fallback: naming convention + pixel-size heuristics.
     if data_path is None:
-        data_path = find_data_path(h5_path, config["sidecar"]["data_paths"])
+        data_path = find_data_path(h5_path, config["hdf5"]["data_paths"])
         print(f"[lazy] auto-detected data_path: {data_path}", flush=True)
     pixel_size = resolve_pixel_size(h5_path, None, config)
     if pixel_size is None:
         raise ValueError(
-            "Could not determine pixel size: no 'multiscales' or 'pixel_size_m' root "
-            "attribute in the HDF5 file, and no config pixel_size_sources entry matched. "
-            "Embed the metadata or extend sidecar.pixel_size_sources in the config."
+            "Could not determine pixel size: no 'multiscales' root attribute in the "
+            "HDF5 file, and no config pixel_size_sources entry matched. Embed the "
+            "metadata or extend hdf5.pixel_size_sources in the config."
         )
 
     group_path = os.path.dirname(data_path)
@@ -176,7 +175,7 @@ def _build_level(h5_path: str, ds_key: str) -> _Level:
         if ds.chunks is None and not ds.is_virtual:
             raise ValueError(
                 f"{ds_key} in {h5_path} is contiguous (not chunked, not virtual) — "
-                "there is no chunk index to serve. Generate a sidecar or rechunk the data."
+                "there is no chunk index to serve. Rechunk the data."
             )
 
     sources = sorted(_physical_sources(h5_path, ds_key), key=lambda s: s[0])
@@ -359,7 +358,7 @@ def annotate_hdf5(h5_path: str, multiscales: list, omero: Optional[dict] = None)
     ``multiscales`` is the OME-NGFF v0.4 list whose dataset paths are HDF5
     dataset paths (voxel size lives in its coordinateTransformations).
     ``omero`` is the optional OME-NGFF display-metadata dict (channel window).
-    Both are stored as JSON string attributes so sidecar generators and the
+    Both are stored as JSON string attributes so writers and the
     lazy mapper can copy them verbatim.
     """
     with h5py.File(h5_path, "r+") as f:

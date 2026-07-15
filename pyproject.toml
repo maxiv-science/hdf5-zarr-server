@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdf5-zarr-serve"
-version = "0.2.0"
+version = "0.3.0"
 description = "Serve HDF5 CT reconstruction pyramids as OME-Zarr over HTTP (no data copy)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-keywords = ["tomography", "zarr", "hdf5", "kerchunk", "ome-zarr", "ct", "synchrotron"]
+keywords = ["tomography", "zarr", "hdf5", "ome-zarr", "ct", "synchrotron"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -23,10 +23,7 @@ classifiers = [
 
 dependencies = [
     "h5py>=3.9",
-    "kerchunk>=0.2.10",
-    "fsspec>=2024.2",
-    "pandas>=2.0",
-    "pyarrow>=14.0",
+    "numcodecs>=0.12",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "pyyaml>=6.0",
@@ -40,7 +37,6 @@ jupyterhub   = ["jupyter-server-proxy>=4"]
 # volume-explorer is a JavaScript/npm tool; see viewers/volume-explorer/ in ome-zarr-viewer
 
 [project.scripts]
-hdf5-zarr-sidecar = "hdf5_zarr_serve.sidecar:main"
 hdf5-zarr-serve   = "hdf5_zarr_serve.server:main"
 hdf5-zarr-open    = "hdf5_zarr_serve.open_cli:main"
 zarr-session      = "hdf5_zarr_serve.session:main"

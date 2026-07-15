@@ -5,12 +5,12 @@
 #
 # Example minimal override file (pass with --config):
 #
-#   sidecar:
+#   hdf5:
 #     pixel_size_sources:
 #       - hdf5_path: /entry/instrument/detector/x_pixel_size
 #         unit: m
 
-sidecar:
+hdf5:
   # HDF5 internal paths to search for the main 3-D volume dataset.
   # Tried in order; the first matching 3-D dataset wins.
   # If none match, the largest 3-D dataset in the file is used as a fallback.

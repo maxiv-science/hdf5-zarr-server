@@ -165,10 +165,14 @@ def create_app(
         try:
             handle = await anyio.to_thread.run_sync(register_source, path)
         except FileNotFoundError:
+            print(f"[server] REJECTED open {path}: file not found", flush=True)
             raise HTTPException(404, f"File not found: {path}")
         except ValueError as exc:  # unresolvable metadata, contiguous dataset, ...
+            print(f"[server] REJECTED open {path}: {exc}", flush=True)
             raise HTTPException(400, str(exc))
         except Exception as exc:  # malformed HDF5, etc.
+            print(f"[server] REJECTED open {path}: {type(exc).__name__}: {exc}", flush=True)
+            traceback.print_exc()
             raise HTTPException(400, f"Could not open {os.path.basename(path)}: {exc}")
         tok = f"{token}/" if token else ""
         scan_url = f"/{tok}{handle}/data.ome.zarr"

@@ -26,23 +26,26 @@ hosted inside JupyterHub via jupyter-server-proxy;
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json as _json
 import os
 import threading
 import traceback
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import anyio.to_thread
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from .config import load_config
 from .lazy import LazyHdf5Mapper
 
 _HDF5_EXTENSIONS = (".h5", ".hdf5", ".nxs")
+_STATUS_PAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_page")
 
 
 # ── App factory ────────────────────────────────────────────────────────────────
@@ -67,6 +70,21 @@ def create_app(
     _registry_paths: dict[str, str] = {}
     _registry_lock = threading.Lock()
 
+    # Recent-activity ring buffer for the /status page — this process has no
+    # log file of its own (stdout goes to the Jupyter server's log, which this
+    # sibling process can't read back), so opens/closes/warnings/rejections
+    # are also kept here for the page to poll via /events.
+    _EVENTS_MAX = int(os.environ.get("ZARR_EVENTS_MAX", "200"))
+    _events: deque = deque(maxlen=_EVENTS_MAX)
+
+    def _log(message: str, level: str = "info") -> None:
+        print(f"[server] {message}", flush=True)
+        _events.append({
+            "time": datetime.datetime.now().strftime("%H:%M:%S"),
+            "level": level,
+            "message": message,
+        })
+
     def register_source(source_path: str) -> str:
         """Load (if needed) and register an HDF5 file by absolute path; return its handle.
 
@@ -87,17 +105,19 @@ def create_app(
                 _registry.move_to_end(handle)  # mark most-recently-used
             else:
                 mapper = LazyHdf5Mapper(abspath)
-                print(f"[server] loaded {abspath} (lazy HDF5 mode)", flush=True)
+                _log(f"loaded {abspath} (lazy HDF5 mode)")
+                for w in getattr(mapper, "warnings", []) or []:
+                    _log(f"{os.path.basename(abspath)}: {w}", level="warning")
                 _registry[handle] = mapper
                 _registry_paths[handle] = abspath
                 # Evict least-recently-used beyond the cap; close its handles.
                 while len(_registry) > _REGISTRY_MAX:
                     old_handle, old_mapper = _registry.popitem(last=False)
-                    _registry_paths.pop(old_handle, None)
+                    old_path = _registry_paths.pop(old_handle, old_handle)
                     close = getattr(old_mapper, "close", None)
                     if callable(close):
                         close()
-                    print(f"[server] evicted {old_handle} (registry cap {_REGISTRY_MAX})", flush=True)
+                    _log(f"evicted {old_path} (registry cap {_REGISTRY_MAX})")
         return handle
 
     def get_mapper(handle: str):
@@ -165,13 +185,13 @@ def create_app(
         try:
             handle = await anyio.to_thread.run_sync(register_source, path)
         except FileNotFoundError:
-            print(f"[server] REJECTED open {path}: file not found", flush=True)
+            _log(f"REJECTED open {path}: file not found", level="error")
             raise HTTPException(404, f"File not found: {path}")
         except ValueError as exc:  # unresolvable metadata, contiguous dataset, ...
-            print(f"[server] REJECTED open {path}: {exc}", flush=True)
+            _log(f"REJECTED open {path}: {exc}", level="error")
             raise HTTPException(400, str(exc))
         except Exception as exc:  # malformed HDF5, etc.
-            print(f"[server] REJECTED open {path}: {type(exc).__name__}: {exc}", flush=True)
+            _log(f"REJECTED open {path}: {type(exc).__name__}: {exc}", level="error")
             traceback.print_exc()
             raise HTTPException(400, f"Could not open {os.path.basename(path)}: {exc}")
         tok = f"{token}/" if token else ""
@@ -179,12 +199,104 @@ def create_app(
         # Echo the ready-to-use URL to the server console so a CLI user sees the result
         host = request.headers.get("host", "")
         full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
-        print(f"[server] opened {os.path.basename(path)}: {full}", flush=True)
-        return {"handle": handle, "scan_url": scan_url}
+        _log(f"opened {os.path.basename(path)}: {full}")
+        # Non-fatal issues found while opening (skipped levels, placeholder pixel
+        # size, …) — callers surface these to the user (labextension notification).
+        warnings = list(getattr(get_mapper(handle), "warnings", []) or [])
+        return {"handle": handle, "scan_url": scan_url, "warnings": warnings}
+
+    @app.get("/files")
+    def list_files() -> dict:
+        """The currently served sources (registry contents), most recent last."""
+        tok = f"{token}/" if token else ""
+        with _registry_lock:
+            return {
+                "files": [
+                    {
+                        "handle": h,
+                        "path": _registry_paths.get(h, ""),
+                        "scan_url": f"/{tok}{h}/data.ome.zarr",
+                        "warnings": list(getattr(m, "warnings", []) or []),
+                    }
+                    for h, m in _registry.items()
+                ]
+            }
+
+    @app.get("/events")
+    def list_events() -> dict:
+        """Recent server activity (opens/closes/warnings/rejections), oldest
+        first — the /status page's substitute for a log file (see _log)."""
+        return {"events": list(_events)}
+
+    @app.post("/close")
+    async def close_source(request: Request) -> dict:
+        """Stop serving a source. Body: {"handle": "…"} or {"path": "/abs/…"}."""
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload or {}
+        handle = payload.get("handle", "")
+        if not handle:
+            path = payload.get("path", "")
+            if not path:
+                raise HTTPException(400, "Missing 'handle' or 'path'.")
+            handle = hashlib.sha256(
+                os.path.abspath(os.path.expanduser(path)).encode()
+            ).hexdigest()[:16]
+        with _registry_lock:
+            mapper = _registry.pop(handle, None)
+            path = _registry_paths.pop(handle, "")
+        if mapper is None:
+            raise HTTPException(404, f"Unknown handle: {handle}")
+        close = getattr(mapper, "close", None)
+        if callable(close):
+            close()
+        _log(f"closed {path or handle}")
+        return {"closed": True, "handle": handle, "path": path}
+
+    # Static assets (status.css / status.js) for the management page, mounted
+    # under a dedicated prefix so they don't collide with the data catch-all
+    # route below. The page itself references them with a relative path
+    # ("status.css"), so this must be reachable at .../status-assets/... from
+    # wherever /status or / is served (see status_page()).
+    app.mount(
+        "/status-assets",
+        StaticFiles(directory=_STATUS_PAGE_DIR),
+        name="status-assets",
+    )
+    _status_html = open(os.path.join(_STATUS_PAGE_DIR, "status.html")).read()
+    # The page can be requested from several different paths (/, /status, and
+    # both again behind a proxy prefix like .../zarr/), so its asset hrefs
+    # must resolve the same relative to *every* one of those — a plain
+    # relative "status.css" would 404 when the page loads at "/" (no trailing
+    # segment to make relative-to). Point them at the fixed mount instead, but
+    # keep that reference itself relative (leading "./", not "/status-assets/
+    # …") so it still works behind an arbitrary proxy prefix.
+    _status_html = _status_html.replace('href="status.css"', 'href="./status-assets/status.css"')
+    _status_html = _status_html.replace('src="status.js"', 'src="./status-assets/status.js"')
+
+    @app.get("/status")
+    def status_page() -> Response:
+        """Management page: served files, each with links straight into the
+        installed viewers (same URL formats as the JupyterLab labextension —
+        volume-explorer ?src=, neuroglancer #!<state>, ITK/VTK Viewer
+        ?image=), a stop-serving button, and a recent-activity panel (this
+        process has no log file of its own — see _log). Markup/styles/script
+        live in status_page/ next to this module; only the asset hrefs are
+        rewritten here (see above) so the same HTML works whether this page
+        loads from /, /status, or behind a proxy prefix.
+        """
+        return Response(content=_status_html, media_type="text/html")
 
     @app.get("/{full_path:path}")
     def read_chunk(full_path: str) -> Response:
-        if full_path in ("health", "open"):
+        if full_path == "":
+            # The server root (e.g. the jupyter-server-proxy launcher tile at
+            # /user/<name>/zarr/) shows the management page rather than a bare
+            # 401/404 — same trust model as /open and /status.
+            return status_page()
+        if full_path in ("health", "open", "files", "close", "status", "events"):
             # belt-and-suspenders — FastAPI should route these before the catch-all
             return Response(status_code=404)
 

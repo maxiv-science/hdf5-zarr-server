@@ -75,25 +75,30 @@ def _is_contiguous(h5_path: str, ds_key: str) -> bool:
     )
 
 
-def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tuple[list, dict]:
-    """Return ([ds_key, ...] ascending, served_zattrs_dict).
+def _discover_candidates(
+    h5_path: str, data_path: Optional[str], config: dict
+) -> tuple[list[tuple[int, str]], float, list[str]]:
+    """Return ([(factor, ds_key), ...] ascending, pixel_um, warnings).
 
-    Pyramid levels come from the naming convention (<data_path>_NN siblings);
-    voxel size from auto-detected pixel-size heuristics. Contiguous levels
-    (no chunk index — common in files predating chunked-output pipelines,
-    e.g. a legacy unchunked full-res `exchange/data` with only its downscales
-    chunked) are silently dropped: the surviving levels still form a usable
-    pyramid, and the .zattrs path indices are renumbered to stay contiguous.
+    Pyramid level candidates come from the naming convention (<data_path>_NN
+    siblings); voxel size from auto-detected pixel-size heuristics. If no
+    pixel size can be determined the volume is still served with a 1 µm
+    placeholder (viewable, but measurements/scale bars are not physical) and
+    a warning is recorded — shown in the /open response and server log.
     """
+    warnings: list[str] = []
     if data_path is None:
         data_path = find_data_path(h5_path, config["hdf5"]["data_paths"])
         print(f"[lazy] auto-detected data_path: {data_path}", flush=True)
     pixel_size = resolve_pixel_size(h5_path, None, config)
     if pixel_size is None:
-        raise ValueError(
-            "Could not determine pixel size: no config pixel_size_sources entry "
-            "matched this HDF5 file. Extend hdf5.pixel_size_sources in the config."
+        warnings.append(
+            "Pixel size could not be determined — using a 1 µm placeholder. Add a " \
+            "matching entry to hdf5.pixel_size_sources in the config to fix."
         )
+        pixel_um = 1.0
+    else:
+        pixel_um = pixel_size * 1e6
 
     group_path = os.path.dirname(data_path)
     ds_base = os.path.basename(data_path)
@@ -110,26 +115,12 @@ def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tu
             if factor > 1:
                 factors.append((factor, f"{group_path}/{k}" if group_path else k))
     factors.sort()
+    return factors, pixel_um, warnings
 
-    usable = [(factor, ds_key) for factor, ds_key in factors if not _is_contiguous(h5_path, ds_key)]
-    if len(usable) < len(factors):
-        usable_keys = {ds_key for _, ds_key in usable}
-        skipped = [ds_key for _, ds_key in factors if ds_key not in usable_keys]
-        print(
-            f"[lazy] skipping contiguous (unchunked) level(s), no chunk index to serve: "
-            f"{', '.join(skipped)}",
-            flush=True,
-        )
-    if not usable:
-        raise ValueError(
-            f"No servable (chunked) pyramid level found in {h5_path} — every "
-            f"candidate dataset ({', '.join(ds_key for _, ds_key in factors)}) is "
-            "contiguous. Rechunk at least one level."
-        )
 
-    pixel_um = pixel_size * 1e6
-    levels = [ds_key for _, ds_key in usable]
-    zattrs = {
+def _make_zattrs(kept: list[tuple[int, str]], pixel_um: float) -> dict:
+    """OME-NGFF multiscales for the levels that survived building (renumbered)."""
+    return {
         "multiscales": [
             {
                 "version": "0.4",
@@ -145,12 +136,11 @@ def _discover_levels(h5_path: str, data_path: Optional[str], config: dict) -> tu
                             {"type": "scale", "scale": [pixel_um * factor] * 3},
                         ],
                     }
-                    for idx, (factor, _) in enumerate(usable)
+                    for idx, (factor, _) in enumerate(kept)
                 ],
             }
         ]
     }
-    return levels, zattrs
 
 
 def _build_level(h5_path: str, ds_key: str) -> _Level:
@@ -211,8 +201,29 @@ class LazyHdf5Mapper:
             config = load_config()
         self._h5_path = os.path.abspath(h5_path)
 
-        level_keys, zattrs = _discover_levels(self._h5_path, data_path, config)
-        self._levels: list[_Level] = [_build_level(self._h5_path, k) for k in level_keys]
+        candidates, pixel_um, warnings = _discover_candidates(self._h5_path, data_path, config)
+        self.warnings: list[str] = warnings
+
+        # Build each candidate level, skipping any that can't be byte-served (contiguous/unchunked
+        self._levels: list[_Level] = []
+        kept: list[tuple[int, str]] = []
+        for factor, ds_key in candidates:
+            try:
+                if _is_contiguous(self._h5_path, ds_key):
+                    raise ValueError("contiguous (unchunked) — no chunk index to serve")
+                self._levels.append(_build_level(self._h5_path, ds_key))
+                kept.append((factor, ds_key))
+            except ValueError as exc:
+                msg = f"Skipped pyramid level {ds_key}: {exc}"
+                self.warnings.append(msg)
+        for w in self.warnings:
+            print(f"[lazy] WARNING: {w}", flush=True)
+        if not self._levels:
+            raise ValueError(
+                f"No servable pyramid level in {self._h5_path}: "
+                + "; ".join(self.warnings)
+            )
+        zattrs = _make_zattrs(kept, pixel_um)
 
         self._meta: dict[str, bytes] = {
             ".zgroup": json.dumps({"zarr_format": 2}).encode(),

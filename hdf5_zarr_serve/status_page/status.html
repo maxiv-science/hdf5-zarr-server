@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>hdf5-zarr-serve</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="status.css" />
+<h1>hdf5-zarr-serve</h1>
+<p class="sub">Currently served files &mdash; open one in a viewer, or stop serving it.</p>
+
+<div id="list"></div>
+<p id="empty" hidden>
+  No files are currently being served. Right-click a <code>*_recon.h5</code>
+  file in JupyterLab to open one.
+</p>
+
+<h2>Recent activity</h2>
+<div id="events"></div>
+
+<template id="file-card">
+  <div class="card">
+    <div class="path"></div>
+    <a class="data" target="_blank" rel="noopener"></a>
+    <div class="viewers">
+      <a class="ve" target="_blank" rel="noopener">
+        <img src="./status-assets/icons/volume-explorer.svg" alt="" />Volume Explorer</a>
+      <a class="ng" target="_blank" rel="noopener">
+        <img src="./status-assets/icons/neuroglancer.svg" alt="" />Neuroglancer</a>
+      <a class="itk" target="_blank" rel="noopener">ITK/VTK Viewer</a>
+      <button class="stop">stop serving</button>
+    </div>
+    <div class="warn" hidden></div>
+  </div>
+</template>
+
+<script src="status.js"></script>

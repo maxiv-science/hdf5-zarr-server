@@ -27,16 +27,23 @@ def _icon_path() -> str:
 def setup_zarr():
     """hdf5-zarr-serve in registry mode, launched on demand by `zarr-session`.
 
-    No launcher tile: the zarr server is a backend the labextension / viewer drive
-    (it has no UI of its own), so it should not appear as a clickable app. Omitting
-    `launcher_entry` keeps it out of the JupyterLab launcher; jupyter-server-proxy
-    still starts it on first request to `/zarr/…`.
+    The launcher tile opens the server root, which serves the management page
+    (list of currently served files + stop-serving buttons; same page as
+    /zarr/status). Note jupyter-server-proxy shows a tile even when
+    launcher_entry is omitted (enabled defaults to True, titled by entry name),
+    so we configure it deliberately rather than getting a bare "zarr" tile
+    that lands on a 401.
     """
-    return {
+    entry = {
         "command": ["zarr-session", "--port", "{port}"],
         "timeout": 60,
         "new_browser_tab": False,
+        "launcher_entry": {"enabled": True, "title": "HDF5-Zarr Server"},
     }
+    icon = _icon_path()
+    if icon:
+        entry["launcher_entry"]["icon_path"] = icon
+    return entry
 
 
 def _volume_explorer_dist() -> str:

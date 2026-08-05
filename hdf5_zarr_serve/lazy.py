@@ -27,6 +27,7 @@ from __future__ import annotations
 import bisect
 import json
 import os
+import re
 import threading
 from typing import Optional
 
@@ -113,8 +114,12 @@ def _is_image_stack_chunk(chunk_shape: tuple, global_shape: tuple) -> bool:
 def _discover_candidates(
     h5_path: str, data_path: Optional[str], config: dict,
     pixel_size_override: Optional[float] = None,
-) -> tuple[list[tuple[int, str]], float, list[str]]:
-    """Return ([(factor, ds_key), ...] ascending, pixel_um, warnings).
+) -> tuple[list[tuple[int, str]], float, list[str], str]:
+    """Return ([(factor, ds_key), ...] ascending, pixel_um, warnings, base_key).
+
+    ``base_key`` is the pyramid's factor-1 base dataset (e.g. 'exchange/data') —
+    the value that means "which pyramid", distinct from whichever level ends up
+    served as level 0.
 
     Pyramid level candidates come from the naming convention (<data_path>_NN
     siblings); voxel size from *pixel_size_override* (metres) when given, else
@@ -138,10 +143,22 @@ def _discover_candidates(
         pixel_um = pixel_size * 1e6
 
     group_path = os.path.dirname(data_path)
-    ds_base = os.path.basename(data_path)
-    factors = [(1, data_path)]
+    ds_leaf = os.path.basename(data_path)
+    # If data_path itself points at a downscale level (e.g. 'exchange/data_02'),
+    # strip the trailing _NN so the pyramid siblings — data, data_02, data_04, …
+    # — are all discovered relative to the *base* name, not 'data_02_NN' (which
+    # doesn't exist). Otherwise only that one level would be served and viewers
+    # would try to load a single huge volume.
+    base_factor = _downscale_factor_from_key(ds_leaf)
+    ds_base = re.sub(r"_\d+$", "", ds_leaf) if base_factor > 1 else ds_leaf
+    base_key = f"{group_path}/{ds_base}" if group_path else ds_base
+
+    factors = []
     with h5py.File(h5_path, "r") as f:
         group = f[group_path] if group_path else f
+        # The base (factor-1) dataset, if present in the file.
+        if ds_base in group and isinstance(group[ds_base], h5py.Dataset):
+            factors.append((1, base_key))
         for k in group.keys():
             if not k.startswith(ds_base + "_"):
                 continue
@@ -151,8 +168,11 @@ def _discover_candidates(
             factor = _downscale_factor_from_key(k)
             if factor > 1:
                 factors.append((factor, f"{group_path}/{k}" if group_path else k))
+    if not factors:  # data_path pointed at something with no pyramid siblings
+        factors.append((1, data_path))
+        base_key = data_path
     factors.sort()
-    return factors, pixel_um, warnings
+    return factors, pixel_um, warnings, base_key
 
 
 def _make_zattrs(kept: list[tuple[int, str]], pixel_um: float) -> dict:
@@ -275,11 +295,14 @@ class LazyHdf5Mapper:
             config = load_config()
         self._h5_path = os.path.abspath(h5_path)
 
-        candidates, pixel_um, warnings = _discover_candidates(
+        candidates, pixel_um, warnings, base_key = _discover_candidates(
             self._h5_path, data_path, config, pixel_size_override=pixel_size
         )
         self.warnings: list[str] = warnings
         self.pixel_um: float = pixel_um  # voxel size at level 0 (µm), for the status UI
+        # The pyramid's base (factor-1) dataset — what "data path" means, distinct
+        # from the served level-0 key (a coarser sibling if the base is skipped).
+        self._base_data_path: str = base_key
 
         # Build each candidate level, skipping any that can't be byte-served
         # (contiguous/unchunked, or image-stack chunking). Skipped levels are
@@ -531,11 +554,16 @@ class LazyHdf5Mapper:
         return out
 
     def info(self) -> dict:
-        """Whole-file summary for the status UI: resolved data path, dtype,
-        level-0 voxel size (µm), number of served levels."""
+        """Whole-file summary for the status UI: the pyramid base data path,
+        dtype, level-0 voxel size (µm), number of served levels.
+
+        ``data_path`` is the *base* dataset the pyramid was discovered from
+        (e.g. 'exchange/data'), not always the served level-0 key — those differ if
+        the base is skipped as image-stack and a coarser sibling becomes level 0.
+        """
         lvl0 = self._levels[0] if self._levels else None
         return {
-            "data_path": lvl0.ds_key if lvl0 else None,
+            "data_path": self._base_data_path,
             "dtype": np.dtype(lvl0.dtype).str if lvl0 and lvl0.dtype is not None else None,
             "pixel_size_um": self.pixel_um,
             "n_levels": len(self._levels),

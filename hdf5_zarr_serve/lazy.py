@@ -77,20 +77,16 @@ class _Level:
         self.dtype = dtype          # numpy dtype (for assembling aggregated blocks)
 
 
-def _is_contiguous(h5_path: str, ds_key: str) -> bool:
-    """A level is unservable (no chunk index) if its dataset — or, for a VDS
-    pyramid, every one of its physical subfile leaves — is stored contiguous."""
-    with h5py.File(h5_path, "r") as f:
-        ds = f[ds_key]
-        if ds.chunks is not None:
-            return False
-        if not ds.is_virtual:
-            return True  # contiguous, not virtual: definitely unservable
-    # VDS: only unservable if ALL physical leaves are contiguous.
-    return all(
-        h5py.File(p, "r")[d].chunks is None
-        for _, p, d in _physical_sources(h5_path, ds_key)
-    )
+class _SkipLevel(Exception):
+    """A candidate pyramid level that cannot be byte-served (contiguous or
+    image-stack chunking). Carries the shape/chunks resolved so far so the
+    status page can list it as a non-servable row."""
+
+    def __init__(self, reason: str, shape=None, chunks=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.shape = list(shape) if shape is not None else None
+        self.chunks = list(chunks) if chunks is not None else None
 
 
 # A chunk this many times larger in-plane than in z is an "image stack" (stored as thin z-slabs), not a spatial block.
@@ -199,18 +195,28 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
         if ds.ndim != 3:
             raise ValueError(f"{ds_key} in {h5_path} is {ds.ndim}-D; only 3-D volumes are supported")
         if ds.chunks is None and not ds.is_virtual:
-            raise ValueError(
-                f"{ds_key} in {h5_path} is contiguous (not chunked, not virtual) — "
-                "there is no chunk index to serve. Rechunk the data."
+            raise _SkipLevel(
+                "contiguous (unchunked) — no chunk index to serve", shape=global_shape
             )
 
+    # One VDS walk per level (opens the master + each subfile once). The first
+    # leaf's chunk shape is read here and reused for the contiguous/image-stack
+    # servability checks
     sources = sorted(_physical_sources(h5_path, ds_key), key=lambda s: s[0])
     z0, fpath0, dset0 = sources[0]
     with h5py.File(fpath0, "r") as f:
         leaf = f[dset0]
-        chunk_shape = tuple(leaf.chunks)
+        leaf_chunks = leaf.chunks
+        if leaf_chunks is None:
+            raise _SkipLevel("contiguous (unchunked) — no chunk index to serve", shape=global_shape)
+        chunk_shape = tuple(leaf_chunks)
         dtype = leaf.dtype
         compressor = _hdf5_compressor(leaf)
+    if _is_image_stack_chunk(chunk_shape, tuple(global_shape)):
+        raise _SkipLevel(
+            "image-stack chunking (z-slices, not spatial blocks)",
+            shape=global_shape, chunks=chunk_shape,
+        )
 
     chunk_z = chunk_shape[0]
     for z_start, fpath, _ in sources:
@@ -284,30 +290,19 @@ class LazyHdf5Mapper:
         kept: list[tuple[int, str]] = []
         for factor, ds_key in candidates:
             try:
-                if _is_contiguous(self._h5_path, ds_key):
-                    raise ValueError("contiguous (unchunked) — no chunk index to serve")
+                # single VDS walk and raises _SkipLevel for non-servable levels (contiguous / image-stack), 
+                # carrying the shape/chunks it already resolved for the status table.
                 level = _build_level(self._h5_path, ds_key, target_chunk_bytes)
-                if _is_image_stack_chunk(level.chunk_shape, level.shape):
-                    self._skipped.append({
-                        "ds_key": ds_key,
-                        "shape": list(level.shape),
-                        "physical_chunks": list(level.chunk_shape),
-                        "reason": "image-stack chunking (z-slices, not spatial blocks)",
-                    })
-                    raise ValueError(
-                        f"image-stack chunking {list(level.chunk_shape)} "
-                        "(stored as z-slices, not spatial blocks) — not servable for 3-D viewing"
-                    )
                 self._levels.append(level)
                 kept.append((factor, ds_key))
-            except ValueError as exc:
-                if not any(s["ds_key"] == ds_key for s in self._skipped):
-                    self._skipped.append({
-                        "ds_key": ds_key, "shape": None,
-                        "physical_chunks": None, "reason": str(exc),
-                    })
-                msg = f"Skipped pyramid level {ds_key}: {exc}"
-                self.warnings.append(msg)
+            except _SkipLevel as skip:
+                self._skipped.append({
+                    "ds_key": ds_key,
+                    "shape": skip.shape,
+                    "physical_chunks": skip.chunks,
+                    "reason": skip.reason,
+                })
+                print(f"[lazy] skipped level {ds_key}: {skip.reason}", flush=True)
         for w in self.warnings:
             print(f"[lazy] WARNING: {w}", flush=True)
         if not self._levels:

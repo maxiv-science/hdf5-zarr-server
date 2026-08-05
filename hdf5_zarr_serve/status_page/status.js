@@ -76,13 +76,14 @@ function renderLevels(card, f, targetMb) {
       servedCells[1],
       l.dtype || "—",
       l.compression || "—",
-      l.servable ? "yes" : (l.reason || "no")
+      l.servable ? "✅" : "❌"  // full reason in row's tooltip
     ];
     for (const c of cells) {
       const td = document.createElement("td");
       td.textContent = c;
       tr.appendChild(td);
     }
+    if (!l.servable && l.reason) tr.title = l.reason;  // hover for the why
     body.appendChild(tr);
   }
 }
@@ -98,14 +99,20 @@ function wireSettings(card, f) {
   const pix = card.querySelector(".pix");
   const dpath = card.querySelector(".dpath");
 
-  // Each input shows the value currently in effect.
+  // Each input shows the value currently in effect. `settings` holds explicit
+  // overrides (null until the user sets one); `info` holds what the server
+  // actually resolved and is serving — so fall back to info for the display,
+  // which is the value the user sees in the details and would edit from.
+  const info = f.info || {};
   aggOn.checked = on;
   if (on) aggMb.value = s.target_chunk_mb;
   aggMb.disabled = !on;
-  pix.value = s.pixel_size_um != null ? s.pixel_size_um : "";
-  dpath.value = s.data_path || "";
+  const effPix = s.pixel_size_um != null ? s.pixel_size_um : info.pixel_size_um;
+  pix.value = effPix != null ? effPix : "";
+  dpath.value = s.data_path || info.data_path || "";
 
-  const currentTarget = () => (aggOn.checked ? parseFloat(aggMb.value) || 0 : 0);
+  // Integer MB only (the served-chunk size is still computed exactly from it).
+  const currentTarget = () => (aggOn.checked ? parseInt(aggMb.value, 10) || 0 : 0);
   renderLevels(card, f, currentTarget());
   const reRender = () => {
     aggMb.disabled = !aggOn.checked;
@@ -121,7 +128,7 @@ function wireSettings(card, f) {
       handle: f.handle,
       path: f.path,
       // Full desired state (null = off / auto), not a partial merge.
-      target_chunk_mb: aggOn.checked ? parseFloat(aggMb.value) || null : null,
+      target_chunk_mb: aggOn.checked ? parseInt(aggMb.value, 10) || null : null,
       pixel_size_um: pix.value.trim() ? parseFloat(pix.value) : null,
       data_path: dpath.value.trim() || null
     };

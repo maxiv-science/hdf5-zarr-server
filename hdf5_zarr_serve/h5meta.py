@@ -25,13 +25,20 @@ _UNIT_TO_M: dict[str, float] = {
 }
 
 
+# Hard ceiling on an aggregated (logical) chunk, regardless of the requested
+# target. Each served aggregated chunk is assembled whole into RAM per request
+# (see LazyHdf5Mapper._assemble), so an unbounded target on a large level would
+# collapse the whole level into one multi-GB block and OOM the (shared) server.
+MAX_SERVED_CHUNK_BYTES = 512 * 1024 * 1024  # 64 MB
+
+
 def chunk_factor_for_target(
     physical_shape: tuple[int, ...], itemsize: int, target_bytes: int
 ) -> tuple[int, int, int]:
     """Per-axis integer aggregation factor to reach ~target_bytes per served chunk.
 
-    Data stored in small chunks forces thousands of tiny HTTP requests. 
-    Grouping N^3 physical chunks into one served ("logical") chunk amortizes the 
+    Data stored in small chunks forces thousands of tiny HTTP requests.
+    Grouping N^3 physical chunks into one served ("logical") chunk amortizes the
     per-request latency.
 
     Returns (1,1,1) - the no-op, verbatim-serving case — when aggregation is
@@ -40,15 +47,24 @@ def chunk_factor_for_target(
     physical grid coarsened by that factor (aggregated chunk = integer x
     physical chunk, which keeps assembly aligned). Anisotropic physical chunks
     (e.g. thin slabs) would over-aggregate in-plane — not handled here.
+
+    The effective target is clamped to ``MAX_SERVED_CHUNK_BYTES`` and the factor
+    is further shrunk (halving uniformly) until the aggregated chunk fits that
+    ceiling, so a caller passing an absurd target can never make the server
+    allocate an unbounded block per request.
     """
     if target_bytes <= 0:
         return (1, 1, 1)
+    target_bytes = min(target_bytes, MAX_SERVED_CHUNK_BYTES)
     phys_bytes = itemsize
     for s in physical_shape:
         phys_bytes *= int(s)
     if phys_bytes <= 0 or phys_bytes >= target_bytes:
         return (1, 1, 1)
     f = max(1, round((target_bytes / phys_bytes) ** (1.0 / 3.0)))
+    # Guarantee the aggregated chunk fits the ceiling even after rounding up.
+    while f > 1 and phys_bytes * f ** 3 > MAX_SERVED_CHUNK_BYTES:
+        f //= 2
     return (f, f, f)
 
 

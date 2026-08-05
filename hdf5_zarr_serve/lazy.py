@@ -200,7 +200,8 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
             )
 
     factor = chunk_factor_for_target(chunk_shape, np.dtype(dtype).itemsize, target_chunk_bytes)
-    # Cap per axis at the number of physical chunks on that axis
+    # Cap per axis at the number of physical chunks on that axis (can only shrink
+    # the factor, so it stays within the byte ceiling chunk_factor_for_target set).
     caps = [max(1, -(-g // c)) for g, c in zip(global_shape, chunk_shape)]  # ceil(g/c)
     factor = (min(factor[0], caps[0]), min(factor[1], caps[1]), min(factor[2], caps[2]))
     if factor == (1, 1, 1):

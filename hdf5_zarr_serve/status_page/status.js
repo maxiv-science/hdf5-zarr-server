@@ -78,6 +78,22 @@ function fillSettings(node, f) {
   };
 }
 
+// When opened as …/status#<handle> (e.g. from the JupyterLab right-click),
+// scroll to that file's card and expand its settings — but only the first time
+// it appears, so the 5 s poll never re-expands a panel the user just closed.
+let _hashFocused = false;
+function focusHashCard() {
+  const handle = window.location.hash.slice(1);
+  if (!handle || _hashFocused) return;
+  const card = document.querySelector(`#list .card[data-handle="${CSS.escape(handle)}"]`);
+  if (!card) return;  // not in the list yet; try again on the next refresh
+  _hashFocused = true;
+  card.classList.add("focused");
+  const settings = card.querySelector(".settings");
+  if (settings) settings.open = true;
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
 async function refreshFiles() {
   // Don't clobber a card the user is editing: skip the re-render (which rebuilds
   // the list wholesale) while any settings panel is open. Events still refresh.
@@ -92,6 +108,7 @@ async function refreshFiles() {
 
   for (const f of files) {
     const node = tpl.content.cloneNode(true);
+    node.querySelector(".card").dataset.handle = f.handle;
     node.querySelector(".path").textContent = f.path;
 
     const links = viewerLinks(f.scan_url);
@@ -107,12 +124,20 @@ async function refreshFiles() {
     if (f.warnings.length) {
       const warn = node.querySelector(".warn");
       warn.hidden = false;
-      warn.innerHTML = f.warnings.map(w => "⚠️ " + w).join("<br>");
+      // textContent per line (not innerHTML): warnings embed file paths / data_path,
+      // which are user-controlled and could otherwise inject markup.
+      warn.textContent = "";
+      f.warnings.forEach((w, i) => {
+        if (i) warn.appendChild(document.createElement("br"));
+        warn.appendChild(document.createTextNode("⚠️ " + w));
+      });
     }
 
     fillSettings(node, f);
     list.appendChild(node);
   }
+
+  focusHashCard();
 
   for (const b of list.querySelectorAll("button.stop")) {
     b.onclick = async () => {
@@ -131,19 +156,28 @@ async function refreshEvents() {
   const r = await fetch("events");
   const { events } = await r.json();
   const el = document.getElementById("events");
+  el.textContent = "";
   if (!events.length) {
-    el.innerHTML = '<div class="empty">No activity yet this session.</div>';
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No activity yet this session.";
+    el.appendChild(empty);
     return;
   }
-  el.innerHTML = events
-    .slice()
-    .reverse()
-    .map(
-      e =>
-        `<div class="row"><span class="time">${e.time}</span>` +
-        `<span class="level-${e.level}">${e.message}</span></div>`
-    )
-    .join("");
+  // Build with DOM nodes / textContent, not innerHTML: event messages embed
+  // file paths (user-controlled) which must not be interpreted as markup.
+  for (const e of events.slice().reverse()) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const time = document.createElement("span");
+    time.className = "time";
+    time.textContent = e.time;
+    const msg = document.createElement("span");
+    msg.className = "level-" + e.level;
+    msg.textContent = e.message;
+    row.append(time, msg);
+    el.appendChild(row);
+  }
 }
 
 function refresh() {
@@ -151,5 +185,37 @@ function refresh() {
   refreshEvents();
 }
 
+// Standalone "Open" form: register an HDF5 file by path via /open, so the page
+// is fully self-serving (no JupyterLab extension needed to add a file).
+function initOpenForm() {
+  const form = document.getElementById("open-form");
+  const input = document.getElementById("open-path");
+  const note = document.getElementById("open-note");
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const path = input.value.trim();
+    if (!path) return;
+    const btn = form.querySelector("button");
+    btn.disabled = true;
+    note.textContent = "opening…";
+    try {
+      const resp = await fetch("open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path })
+      });
+      if (!resp.ok) throw new Error((await resp.json()).detail || resp.status);
+      note.textContent = "opened";
+      input.value = "";
+      refresh();
+    } catch (e) {
+      note.textContent = "failed: " + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+initOpenForm();
 refresh();
 setInterval(refresh, 5000);

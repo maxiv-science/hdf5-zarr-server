@@ -263,3 +263,45 @@ button.stop:hover {
   color: var(--muted);
   padding: 0.8em 1em;
 }
+
+/* Standalone "Open" form */
+#open-form {
+  display: flex;
+  gap: 0.5em;
+  align-items: center;
+  margin: 1em 0 1.5em;
+  flex-wrap: wrap;
+}
+#open-form input {
+  flex: 1 1 24em;
+  min-width: 14em;
+  padding: 0.5em 0.7em;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--fg);
+  font: inherit;
+}
+#open-form button {
+  padding: 0.5em 1.2em;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+#open-form button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+#open-note {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+/* Card focused via …/status#<handle> (opened from the JupyterLab right-click) */
+.card.focused {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

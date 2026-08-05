@@ -308,6 +308,15 @@ def create_app(
             for k in ("target_chunk_mb", "pixel_size_um", "data_path")
             if k in payload
         }
+        # Validate numeric inputs up front. A None means "off/auto" and is fine;
+        # a present value must be sensible. (The server also hard-caps the served
+        # chunk size in chunk_factor_for_target, so this is UX, not the safety net.)
+        tcm = updates.get("target_chunk_mb")
+        if tcm is not None and (not isinstance(tcm, (int, float)) or tcm <= 0):
+            raise HTTPException(400, "target_chunk_mb must be a positive number (or null to disable).")
+        px = updates.get("pixel_size_um")
+        if px is not None and (not isinstance(px, (int, float)) or px <= 0):
+            raise HTTPException(400, "pixel_size_um must be a positive number (or null to auto-detect).")
         try:
             handle = await anyio.to_thread.run_sync(register_source, path, updates)
         except FileNotFoundError:

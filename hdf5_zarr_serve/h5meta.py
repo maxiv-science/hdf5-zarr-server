@@ -29,7 +29,7 @@ _UNIT_TO_M: dict[str, float] = {
 # target. Each served aggregated chunk is assembled whole into RAM per request
 # (see LazyHdf5Mapper._assemble), so an unbounded target on a large level would
 # collapse the whole level into one multi-GB block and OOM the (shared) server.
-MAX_SERVED_CHUNK_BYTES = 512 * 1024 * 1024  # 64 MB
+MAX_SERVED_CHUNK_BYTES = 512 * 1024 * 1024  # 512 MB
 
 
 def chunk_factor_for_target(

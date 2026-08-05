@@ -305,3 +305,47 @@ button.stop:hover {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* Details table + grid inside the settings panel */
+.detail-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25em 1em;
+  margin-bottom: 0.9em;
+  font-size: 0.9em;
+}
+.detail-grid .detail-k {
+  color: var(--muted);
+}
+.detail-grid .detail-v {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+table.levels {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85em;
+  margin-bottom: 1em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+table.levels th,
+table.levels td {
+  text-align: left;
+  padding: 0.3em 0.6em;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+table.levels th {
+  color: var(--muted);
+  font-weight: 600;
+}
+table.levels tbody tr:last-child td {
+  border-bottom: none;
+}
+.edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+  padding-top: 0.8em;
+  border-top: 1px solid var(--border);
+}

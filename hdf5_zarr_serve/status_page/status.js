@@ -32,7 +32,41 @@ function chunkHint(levels, aggregating) {
     : "chunks " + phys;
 }
 
+function fillDetails(node, f) {
+  // Read-only summary of the file as currently served (from /files → info + levels).
+  const info = f.info || {};
+  const shp = a => (a ? "[" + a.join(",") + "]" : "—");
+  node.querySelector(".info-dpath").textContent = info.data_path || "—";
+  node.querySelector(".info-dtype").textContent = info.dtype || "—";
+  node.querySelector(".info-pixel").textContent =
+    info.pixel_size_um != null ? info.pixel_size_um + " µm" : "—";
+  node.querySelector(".info-nlevels").textContent =
+    info.n_levels != null ? String(info.n_levels) : "—";
+
+  const body = node.querySelector(".levels-body");
+  body.textContent = "";
+  for (const l of f.levels || []) {
+    const tr = document.createElement("tr");
+    const cells = [
+      String(l.level),
+      shp(l.shape),
+      shp(l.physical_chunks),
+      shp(l.served_chunks),
+      l.dtype || "—",
+      l.compression || "—"
+    ];
+    for (const c of cells) {
+      const td = document.createElement("td");
+      td.textContent = c;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+
 function fillSettings(node, f) {
+  fillDetails(node, f);
+
   const s = f.settings || {};
   const on = s.target_chunk_mb != null;
   const aggOn = node.querySelector(".agg-on");

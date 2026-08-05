@@ -151,11 +151,13 @@ def create_app(
                 close = getattr(old, "close", None)
                 if callable(close):
                     close()
-            action = "reloaded" if handle in _registry else "loaded"
+            is_reload = handle in _registry
             _registry[handle] = mapper
             _registry.move_to_end(handle)
             _registry_settings[handle] = settings
-            _log(f"{action} {abspath} (lazy HDF5 mode)")
+            # On an /update-driven rebuild the /update handler logs the user-facing "updated …: {changes}" line
+            if not (updates and is_reload):
+                _log(f"{'reloaded' if is_reload else 'loaded'} {abspath} (lazy HDF5 mode)")
             for w in getattr(mapper, "warnings", []) or []:
                 _log(f"{os.path.basename(abspath)}: {w}", level="warning")
             # Evict least-recently-used beyond the cap; close its handles.
@@ -276,6 +278,7 @@ def create_app(
                         "pixel_size_um": s.get("pixel_size_um"),
                         "data_path": s.get("data_path"),
                     },
+                    "info": m.info() if hasattr(m, "info") else {},
                     "levels": m.level_summary() if hasattr(m, "level_summary") else [],
                 })
             return {"files": out}

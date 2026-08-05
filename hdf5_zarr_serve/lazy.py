@@ -252,6 +252,7 @@ class LazyHdf5Mapper:
             self._h5_path, data_path, config, pixel_size_override=pixel_size
         )
         self.warnings: list[str] = warnings
+        self.pixel_um: float = pixel_um  # voxel size at level 0 (µm), for the status UI
 
         # Build each candidate level, skipping any that can't be byte-served (contiguous/unchunked
         self._levels: list[_Level] = []
@@ -443,18 +444,49 @@ class LazyHdf5Mapper:
                     block[i * pz:(i + 1) * pz, j * py:(j + 1) * py, k * px:(k + 1) * px] = arr
         return block.tobytes()
 
+    @staticmethod
+    def _compression_label(compressor: Optional[dict]) -> str:
+        """Human-readable codec summary for the status UI ('none', 'blosc/zstd', 'zlib')."""
+        if not compressor:
+            return "none"
+        cid = compressor.get("id", "?")
+        if cid == "blosc":
+            return f"blosc/{compressor.get('cname', '?')}"
+        return cid
+
     def level_summary(self) -> list[dict]:
-        """Per-level physical vs served chunk shape — for the status page UI."""
+        """Per-level shape, chunk layout, dtype and compression — for the status UI.
+
+        ``physical_chunks`` is the stored HDF5 chunk shape; ``served_chunks`` is
+        what the client sees (physical x aggregation factor). ``compression`` is
+        the *stored* codec — note that when aggregation is on (factor != 1,1,1)
+        the served chunks are re-assembled raw, so the served .zarray advertises
+        no compressor even though the stored chunks use this one.
+        """
         out = []
         for idx, lvl in enumerate(self._levels):
             out.append({
                 "level": idx,
+                "ds_key": lvl.ds_key,
                 "shape": list(lvl.shape) if lvl.shape else None,
                 "physical_chunks": list(lvl.chunk_shape),
                 "served_chunks": [c * f for c, f in zip(lvl.chunk_shape, lvl.factor)],
                 "factor": list(lvl.factor),
+                "dtype": np.dtype(lvl.dtype).str if lvl.dtype is not None else None,
+                "compression": self._compression_label(lvl.compressor),
             })
         return out
+
+    def info(self) -> dict:
+        """Whole-file summary for the status UI: resolved data path, dtype,
+        level-0 voxel size (µm), number of served levels."""
+        lvl0 = self._levels[0] if self._levels else None
+        return {
+            "data_path": lvl0.ds_key if lvl0 else None,
+            "dtype": np.dtype(lvl0.dtype).str if lvl0 and lvl0.dtype is not None else None,
+            "pixel_size_um": self.pixel_um,
+            "n_levels": len(self._levels),
+        }
 
     def close(self) -> None:
         with self._h5_lock:

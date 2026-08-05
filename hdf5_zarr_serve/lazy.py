@@ -93,6 +93,27 @@ def _is_contiguous(h5_path: str, ds_key: str) -> bool:
     )
 
 
+# A chunk this many times larger in-plane than in z is an "image stack" (stored as thin z-slabs), not a spatial block.
+_IMAGE_STACK_ASPECT = 1e6
+
+
+def _is_image_stack_chunk(chunk_shape: tuple, global_shape: tuple) -> bool:
+    """True if the stored chunk is a thin z-slab (image-stack layout), not a spatial block.
+
+    Such a level is unusable for volumetric viewing: every chunk is a whole (or
+    near-whole) z-slice, so loading any sub-volume drags in enormous chunks that
+    are mostly discarded, and there is one chunk row per z-plane. We skip it like
+    a contiguous level (the finer, spatially-chunked pyramid levels remain).
+
+    Signal: the chunk is thin in z but broad in-plane — the in-plane area vastly
+    exceeds the z depth. Measured as ``(cy*cx) / cz`` (voxels of plane per z
+    layer) crossing ``_IMAGE_STACK_ASPECT``. A cubic block stays far below it;
+    a 1-thick slab of a large plane sits far above.
+    """
+    cz, cy, cx = chunk_shape
+    return (cy * cx) / max(1, cz) >= _IMAGE_STACK_ASPECT
+
+
 def _discover_candidates(
     h5_path: str, data_path: Optional[str], config: dict,
     pixel_size_override: Optional[float] = None,
@@ -254,16 +275,37 @@ class LazyHdf5Mapper:
         self.warnings: list[str] = warnings
         self.pixel_um: float = pixel_um  # voxel size at level 0 (µm), for the status UI
 
-        # Build each candidate level, skipping any that can't be byte-served (contiguous/unchunked
+        # Build each candidate level, skipping any that can't be byte-served
+        # (contiguous/unchunked, or image-stack chunking). Skipped levels are
+        # recorded (with reason + shape/chunks when known) so the status page
+        # can list them as non-servable rows.
         self._levels: list[_Level] = []
+        self._skipped: list[dict] = []
         kept: list[tuple[int, str]] = []
         for factor, ds_key in candidates:
             try:
                 if _is_contiguous(self._h5_path, ds_key):
                     raise ValueError("contiguous (unchunked) — no chunk index to serve")
-                self._levels.append(_build_level(self._h5_path, ds_key, target_chunk_bytes))
+                level = _build_level(self._h5_path, ds_key, target_chunk_bytes)
+                if _is_image_stack_chunk(level.chunk_shape, level.shape):
+                    self._skipped.append({
+                        "ds_key": ds_key,
+                        "shape": list(level.shape),
+                        "physical_chunks": list(level.chunk_shape),
+                        "reason": "image-stack chunking (z-slices, not spatial blocks)",
+                    })
+                    raise ValueError(
+                        f"image-stack chunking {list(level.chunk_shape)} "
+                        "(stored as z-slices, not spatial blocks) — not servable for 3-D viewing"
+                    )
+                self._levels.append(level)
                 kept.append((factor, ds_key))
             except ValueError as exc:
+                if not any(s["ds_key"] == ds_key for s in self._skipped):
+                    self._skipped.append({
+                        "ds_key": ds_key, "shape": None,
+                        "physical_chunks": None, "reason": str(exc),
+                    })
                 msg = f"Skipped pyramid level {ds_key}: {exc}"
                 self.warnings.append(msg)
         for w in self.warnings:
@@ -474,6 +516,22 @@ class LazyHdf5Mapper:
                 "factor": list(lvl.factor),
                 "dtype": np.dtype(lvl.dtype).str if lvl.dtype is not None else None,
                 "compression": self._compression_label(lvl.compressor),
+                "servable": True,
+            })
+        # Non-servable candidate levels (contiguous / image-stack), so the UI can
+        # show them greyed-out with a reason instead of silently omitting them.
+        for sk in self._skipped:
+            out.append({
+                "level": None,
+                "ds_key": sk["ds_key"],
+                "shape": sk["shape"],
+                "physical_chunks": sk["physical_chunks"],
+                "served_chunks": None,
+                "factor": None,
+                "dtype": None,
+                "compression": None,
+                "servable": False,
+                "reason": sk["reason"],
             })
         return out
 

@@ -20,40 +20,63 @@ function viewerLinks(scanUrl) {
   };
 }
 
-function chunkHint(levels, aggregating) {
-  // levels[0] carries physical vs served chunk shape (see /files). Show the
-  // "physical → served" transform when aggregation is on, else just the chunks.
-  const l = levels && levels[0];
-  if (!l) return "";
-  const phys = "[" + l.physical_chunks.join(",") + "]";
-  const served = "[" + l.served_chunks.join(",") + "]";
-  return aggregating && served !== phys
-    ? "chunks " + phys + " → served " + served
-    : "chunks " + phys;
+// numpy dtype string ("<u2", "<f4", …) → itemsize in bytes.
+function dtypeBytes(dt) {
+  const m = /(\d+)$/.exec(dt || "");
+  return m ? parseInt(m[1], 10) : 0;
 }
 
-function fillDetails(node, f) {
-  // Read-only summary of the file as currently served (from /files → info + levels).
-  const info = f.info || {};
-  const shp = a => (a ? "[" + a.join(",") + "]" : "—");
-  node.querySelector(".info-dpath").textContent = info.data_path || "—";
-  node.querySelector(".info-dtype").textContent = info.dtype || "—";
-  node.querySelector(".info-pixel").textContent =
-    info.pixel_size_um != null ? info.pixel_size_um + " µm" : "—";
-  node.querySelector(".info-nlevels").textContent =
-    info.n_levels != null ? String(info.n_levels) : "—";
+function humanBytes(n) {
+  if (!n) return "—";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(n < 10 && i > 0 ? 1 : 0) + " " + u[i];
+}
 
-  const body = node.querySelector(".levels-body");
+// Simulate the server's chunk-aggregation for a served-chunk shape, so the
+// table's "served chunk" / "size" columns update live as the target changes
+// (before Apply). Mirrors chunk_factor_for_target in h5meta.py: uniform
+// cube-root factor, clamped to the byte ceiling; verbatim when already big.
+const MAX_SERVED_CHUNK_BYTES = 512 * 1024 * 1024;
+function servedChunkFor(physChunk, itemsize, targetMb) {
+  if (!targetMb || targetMb <= 0) return physChunk.slice();
+  let target = Math.min(targetMb * 1024 * 1024, MAX_SERVED_CHUNK_BYTES);
+  let phys = itemsize;
+  for (const c of physChunk) phys *= c;
+  if (phys <= 0 || phys >= target) return physChunk.slice();
+  let f = Math.max(1, Math.round(Math.cbrt(target / phys)));
+  while (f > 1 && phys * f * f * f > MAX_SERVED_CHUNK_BYTES) f = Math.floor(f / 2);
+  return physChunk.map(c => c * f);
+}
+
+// (Re)render the levels table for the target currently in the aggregation input.
+function renderLevels(card, f, targetMb) {
+  const shp = a => (a ? "[" + a.join(",") + "]" : "—");
+  const body = card.querySelector(".levels-body");
   body.textContent = "";
   for (const l of f.levels || []) {
     const tr = document.createElement("tr");
+    let servedCells;
+    if (l.servable) {
+      const itemsize = dtypeBytes(l.dtype);
+      const served = servedChunkFor(l.physical_chunks, itemsize, targetMb);
+      let bytes = itemsize;
+      for (const c of served) bytes *= c;
+      servedCells = [shp(served), humanBytes(bytes)];
+    } else {
+      tr.classList.add("skipped");
+      servedCells = ["—", "—"];
+    }
     const cells = [
-      String(l.level),
+      l.servable ? String(l.level) : "—",
       shp(l.shape),
       shp(l.physical_chunks),
-      shp(l.served_chunks),
+      servedCells[0],
+      servedCells[1],
       l.dtype || "—",
-      l.compression || "—"
+      l.compression || "—",
+      l.servable ? "yes" : (l.reason || "no")
     ];
     for (const c of cells) {
       const td = document.createElement("td");
@@ -64,32 +87,40 @@ function fillDetails(node, f) {
   }
 }
 
-function fillSettings(node, f) {
-  fillDetails(node, f);
-
+// Wire up a card's settings form. `card` is the LIVE element already in the DOM
+// (querying the pre-append fragment returns nulls once appendChild empties it —
+// that was the "Cannot set properties of null" bug).
+function wireSettings(card, f) {
   const s = f.settings || {};
   const on = s.target_chunk_mb != null;
-  const aggOn = node.querySelector(".agg-on");
-  const aggMb = node.querySelector(".agg-mb");
-  const pix = node.querySelector(".pix");
-  const dpath = node.querySelector(".dpath");
-  const hint = node.querySelector(".chunk-hint");
+  const aggOn = card.querySelector(".agg-on");
+  const aggMb = card.querySelector(".agg-mb");
+  const pix = card.querySelector(".pix");
+  const dpath = card.querySelector(".dpath");
+
+  // Each input shows the value currently in effect.
   aggOn.checked = on;
   if (on) aggMb.value = s.target_chunk_mb;
   aggMb.disabled = !on;
   pix.value = s.pixel_size_um != null ? s.pixel_size_um : "";
   dpath.value = s.data_path || "";
-  hint.textContent = chunkHint(f.levels, on);
-  aggOn.onchange = () => { aggMb.disabled = !aggOn.checked; };
 
-  node.querySelector(".apply").onclick = async ev => {
+  const currentTarget = () => (aggOn.checked ? parseFloat(aggMb.value) || 0 : 0);
+  renderLevels(card, f, currentTarget());
+  const reRender = () => {
+    aggMb.disabled = !aggOn.checked;
+    renderLevels(card, f, currentTarget());
+  };
+  aggOn.onchange = reRender;
+  aggMb.oninput = reRender;
+
+  card.querySelector(".apply").onclick = async ev => {
     const btn = ev.currentTarget;
-    const note = node.querySelector(".apply-note");
+    const note = card.querySelector(".apply-note");
     const body = {
       handle: f.handle,
       path: f.path,
-      // The form is the full desired state, so all three are always sent
-      // (null = off / auto), not a partial merge.
+      // Full desired state (null = off / auto), not a partial merge.
       target_chunk_mb: aggOn.checked ? parseFloat(aggMb.value) || null : null,
       pixel_size_um: pix.value.trim() ? parseFloat(pix.value) : null,
       data_path: dpath.value.trim() || null
@@ -104,6 +135,7 @@ function fillSettings(node, f) {
       });
       if (!resp.ok) throw new Error((await resp.json()).detail || resp.status);
       note.textContent = "applied — reopen the viewer to see changes";
+      refresh();  // pull the authoritative served layout the server just built
     } catch (e) {
       note.textContent = "failed: " + e.message;
     } finally {
@@ -167,8 +199,10 @@ async function refreshFiles() {
       });
     }
 
-    fillSettings(node, f);
+    // Append first, then wire the LIVE card element — a document fragment is
+    // emptied by appendChild, so querying `node` afterwards returns nulls.
     list.appendChild(node);
+    wireSettings(list.lastElementChild, f);
   }
 
   focusHashCard();

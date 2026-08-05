@@ -184,12 +184,6 @@ button.stop:hover {
   max-width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-.chunk-hint {
-  color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.9em;
-  margin-left: 1.7em;
-}
 .settings-actions {
   display: flex;
   align-items: center;
@@ -306,26 +300,20 @@ button.stop:hover {
   outline-offset: 2px;
 }
 
-/* Details table + grid inside the settings panel */
-.detail-grid {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.25em 1em;
-  margin-bottom: 0.9em;
-  font-size: 0.9em;
+.edit-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6em;
+  margin-bottom: 1em;
+  padding-bottom: 0.9em;
+  border-bottom: 1px solid var(--border);
 }
-.detail-grid .detail-k {
-  color: var(--muted);
-}
-.detail-grid .detail-v {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  word-break: break-all;
-}
+
+/* Per-level details table */
 table.levels {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.85em;
-  margin-bottom: 1em;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 table.levels th,
@@ -342,10 +330,8 @@ table.levels th {
 table.levels tbody tr:last-child td {
   border-bottom: none;
 }
-.edit {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6em;
-  padding-top: 0.8em;
-  border-top: 1px solid var(--border);
+/* Non-servable level (contiguous / image-stack) */
+table.levels tr.skipped td {
+  color: var(--muted);
+  font-style: italic;
 }

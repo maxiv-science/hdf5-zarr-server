@@ -12,13 +12,12 @@ function viewerLinks(scanUrl, nLevels) {
     layers: [{ type: "image", source: "zarr2://" + zarrFull, name: scanUrl }],
     layout: "4panel"
   });
-  const veBase = "../volume-explorer/?src=" + encodeURIComponent(zarrFull);
   // use volume-explorer ?scale=N to force coarsest pyramid level to be served
-  const coarsest = nLevels > 1 ? nLevels - 1 : 0;
+  let ve = "../volume-explorer/?src=" + encodeURIComponent(zarrFull);
+  if (nLevels > 1) ve += "&scale=" + (nLevels - 1);
   return {
     data: zarrFull,
-    ve: veBase,
-    veCoarsest: veBase + "&scale=" + coarsest,
+    ve: ve,
     ng: "../neuroglancer/#!" + encodeURIComponent(state),
     itk: "../itk-vtk-viewer/?image=" + encodeURIComponent(zarrFull)
   };
@@ -196,14 +195,6 @@ async function refreshFiles() {
     node.querySelector(".ve").href = links.ve;
     node.querySelector(".ng").href = links.ng;
     node.querySelector(".itk").href = links.itk;
-    // "coarsest" escape-hatch link: only meaningful when there's >1 level.
-    const veCoarsest = node.querySelector(".ve-coarsest");
-    if (nLevels > 1) {
-      veCoarsest.href = links.veCoarsest;
-      veCoarsest.hidden = false;
-    } else {
-      veCoarsest.hidden = true;
-    }
 
     node.querySelector(".stop").dataset.handle = f.handle;
 

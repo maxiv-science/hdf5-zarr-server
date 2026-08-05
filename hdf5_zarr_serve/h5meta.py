@@ -25,6 +25,33 @@ _UNIT_TO_M: dict[str, float] = {
 }
 
 
+def chunk_factor_for_target(
+    physical_shape: tuple[int, ...], itemsize: int, target_bytes: int
+) -> tuple[int, int, int]:
+    """Per-axis integer aggregation factor to reach ~target_bytes per served chunk.
+
+    Data stored in small chunks forces thousands of tiny HTTP requests. 
+    Grouping N^3 physical chunks into one served ("logical") chunk amortizes the 
+    per-request latency.
+
+    Returns (1,1,1) - the no-op, verbatim-serving case — when aggregation is
+    disabled (``target_bytes <= 0``) or the physical chunk already meets the
+    target. Otherwise a *uniform* cube-root factor, so the logical grid is the
+    physical grid coarsened by that factor (aggregated chunk = integer x
+    physical chunk, which keeps assembly aligned). Anisotropic physical chunks
+    (e.g. thin slabs) would over-aggregate in-plane — not handled here.
+    """
+    if target_bytes <= 0:
+        return (1, 1, 1)
+    phys_bytes = itemsize
+    for s in physical_shape:
+        phys_bytes *= int(s)
+    if phys_bytes <= 0 or phys_bytes >= target_bytes:
+        return (1, 1, 1)
+    f = max(1, round((target_bytes / phys_bytes) ** (1.0 / 3.0)))
+    return (f, f, f)
+
+
 def find_data_path(h5_path: str, data_paths: Optional[list[str]] = None) -> str:
     """Return the HDF5 path of the main 3-D volume dataset.
 

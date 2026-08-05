@@ -67,8 +67,15 @@ def create_app(
     # open HDF5 file handles, so cap it and evict the least-recently-used.
     _REGISTRY_MAX = int(os.environ.get("ZARR_REGISTRY_MAX", "4"))
     _registry: "OrderedDict[str, object]" = OrderedDict()
-    _registry_paths: dict[str, str] = {}
+    # Per-handle registration settings (path + tunables), same lifecycle as the
+    # mapper (dropped on evict/close). The handle is sha256(path) only, so a file
+    # has exactly one registration; its tunables are changed in place via /update.
+    _registry_settings: dict[str, dict] = {}
     _registry_lock = threading.Lock()
+
+    # Deployment-wide default chunk-aggregation target (MB); 0 = off (the default).
+    # /open uses it; /update overrides per file. See LazyHdf5Mapper target_chunk_bytes.
+    _DEFAULT_TARGET_MB = float(os.environ.get("HDF5_ZARR_TARGET_CHUNK_MB", "0") or 0)
 
     # Recent-activity ring buffer for the /status page — this process has no
     # log file of its own (stdout goes to the Jupyter server's log, which this
@@ -85,12 +92,10 @@ def create_app(
             "message": message,
         })
 
-    def register_source(source_path: str) -> str:
-        """Load (if needed) and register an HDF5 file by absolute path; return its handle.
+    def _handle_for(abspath: str) -> str:
+        return hashlib.sha256(abspath.encode()).hexdigest()[:16]
 
-        Chunk offsets are resolved on demand from the HDF5 chunk index — no
-        pre-built index of any kind.
-        """
+    def _validate_path(source_path: str) -> str:
         abspath = os.path.abspath(os.path.expanduser(source_path))
         if not os.path.isfile(abspath):
             raise FileNotFoundError(abspath)
@@ -99,25 +104,68 @@ def create_app(
                 f"Unsupported file type: {os.path.basename(abspath)} — expected an HDF5 file "
                 f"({', '.join(_HDF5_EXTENSIONS)})."
             )
-        handle = hashlib.sha256(abspath.encode()).hexdigest()[:16]
+        return abspath
+
+    def _build_mapper(settings: dict):
+        target_bytes = int(round((settings.get("target_chunk_mb") or 0) * 1024 * 1024))
+        pixel_um = settings.get("pixel_size_um")
+        pixel_m = pixel_um * 1e-6 if pixel_um else None
+        return LazyHdf5Mapper(
+            settings["path"],
+            data_path=settings.get("data_path") or None,
+            pixel_size=pixel_m,
+            target_chunk_bytes=target_bytes,
+        )
+
+    def register_source(source_path: str, updates: dict | None = None) -> str:
+        """Register an HDF5 file by absolute path; return its handle.
+
+        ``updates is None`` — /open semantics: register with defaults if absent,
+        else just touch (LRU) and keep the current registration as-is.
+        ``updates`` a dict — /update semantics: merge those keys into the current
+        settings and REBUILD the mapper in place (same handle, same URL). Keys:
+        target_chunk_mb, pixel_size_um, data_path. A file has one registration
+        (handle = sha256(path)); settings are its only mutable state.
+        """
+        abspath = _validate_path(source_path)
+        handle = _handle_for(abspath)
         with _registry_lock:
-            if handle in _registry:
-                _registry.move_to_end(handle)  # mark most-recently-used
-            else:
-                mapper = LazyHdf5Mapper(abspath)
-                _log(f"loaded {abspath} (lazy HDF5 mode)")
-                for w in getattr(mapper, "warnings", []) or []:
-                    _log(f"{os.path.basename(abspath)}: {w}", level="warning")
-                _registry[handle] = mapper
-                _registry_paths[handle] = abspath
-                # Evict least-recently-used beyond the cap; close its handles.
-                while len(_registry) > _REGISTRY_MAX:
-                    old_handle, old_mapper = _registry.popitem(last=False)
-                    old_path = _registry_paths.pop(old_handle, old_handle)
-                    close = getattr(old_mapper, "close", None)
-                    if callable(close):
-                        close()
-                    _log(f"evicted {old_path} (registry cap {_REGISTRY_MAX})")
+            if updates is None and handle in _registry:
+                _registry.move_to_end(handle)  # touch; keep existing settings
+                return handle
+
+            prev = _registry_settings.get(handle) or {
+                "path": abspath,
+                "target_chunk_mb": _DEFAULT_TARGET_MB or None,
+                "pixel_size_um": None,
+                "data_path": None,
+            }
+            settings = dict(prev)
+            settings["path"] = abspath
+            if updates:
+                settings.update(updates)  # only keys present in `updates` change
+
+            mapper = _build_mapper(settings)  # may raise (bad file / no servable level)
+            old = _registry.get(handle)
+            if old is not None and old is not mapper:
+                close = getattr(old, "close", None)
+                if callable(close):
+                    close()
+            action = "reloaded" if handle in _registry else "loaded"
+            _registry[handle] = mapper
+            _registry.move_to_end(handle)
+            _registry_settings[handle] = settings
+            _log(f"{action} {abspath} (lazy HDF5 mode)")
+            for w in getattr(mapper, "warnings", []) or []:
+                _log(f"{os.path.basename(abspath)}: {w}", level="warning")
+            # Evict least-recently-used beyond the cap; close its handles.
+            while len(_registry) > _REGISTRY_MAX:
+                old_handle, old_mapper = _registry.popitem(last=False)
+                old_settings = _registry_settings.pop(old_handle, {})
+                close = getattr(old_mapper, "close", None)
+                if callable(close):
+                    close()
+                _log(f"evicted {old_settings.get('path', old_handle)} (registry cap {_REGISTRY_MAX})")
         return handle
 
     def get_mapper(handle: str):
@@ -144,7 +192,7 @@ def create_app(
                 if callable(close):
                     close()
             _registry.clear()
-            _registry_paths.clear()
+            _registry_settings.clear()
 
     app = FastAPI(title="hdf5-zarr-serve", docs_url=None, redoc_url=None, lifespan=_lifespan)
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
@@ -200,27 +248,83 @@ def create_app(
         host = request.headers.get("host", "")
         full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
         _log(f"opened {os.path.basename(path)}: {full}")
-        # Non-fatal issues found while opening (skipped levels, placeholder pixel
-        # size, …) — callers surface these to the user (labextension notification).
+        # Errors found while opening (skipped levels, missing placeholder pixel size, …)
         warnings = list(getattr(get_mapper(handle), "warnings", []) or [])
         return {"handle": handle, "scan_url": scan_url, "warnings": warnings}
 
     @app.get("/files")
     def list_files() -> dict:
-        """The currently served sources (registry contents), most recent last."""
+        """The currently served sources (registry contents), most recent last.
+
+        Each entry carries its mutable ``settings`` (target_chunk_mb,
+        pixel_size_um, data_path) and per-level ``levels`` (physical vs served
+        chunk shape), so the status page can show current values and the
+        "physical → served" aggregation hint.
+        """
         tok = f"{token}/" if token else ""
         with _registry_lock:
-            return {
-                "files": [
-                    {
-                        "handle": h,
-                        "path": _registry_paths.get(h, ""),
-                        "scan_url": f"/{tok}{h}/data.ome.zarr",
-                        "warnings": list(getattr(m, "warnings", []) or []),
-                    }
-                    for h, m in _registry.items()
-                ]
-            }
+            out = []
+            for h, m in _registry.items():
+                s = _registry_settings.get(h, {})
+                out.append({
+                    "handle": h,
+                    "path": s.get("path", ""),
+                    "scan_url": f"/{tok}{h}/data.ome.zarr",
+                    "warnings": list(getattr(m, "warnings", []) or []),
+                    "settings": {
+                        "target_chunk_mb": s.get("target_chunk_mb"),
+                        "pixel_size_um": s.get("pixel_size_um"),
+                        "data_path": s.get("data_path"),
+                    },
+                    "levels": m.level_summary() if hasattr(m, "level_summary") else [],
+                })
+            return {"files": out}
+
+    @app.post("/update")
+    async def update_source(request: Request) -> dict:
+        """Change a served file's settings in place (same handle + scan_url).
+
+        Body: {"path" | "handle", target_chunk_mb?, pixel_size_um?, data_path?}.
+        Only the keys present are changed; the mapper is rebuilt with the merged
+        settings. Registers the file if it wasn't open yet (so this can also
+        rescue a file whose auto-detected pixel size / data path was wrong).
+        Because the handle is path-only, this never creates a second
+        registration — it's how you change a file that's "servable once".
+        """
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload or {}
+        path = payload.get("path", "")
+        if not path:
+            prev = _registry_settings.get(payload.get("handle", ""))
+            if prev:
+                path = prev["path"]
+        if not path:
+            raise HTTPException(400, "Missing 'path' (or a known 'handle').")
+        updates = {
+            k: payload[k]
+            for k in ("target_chunk_mb", "pixel_size_um", "data_path")
+            if k in payload
+        }
+        try:
+            handle = await anyio.to_thread.run_sync(register_source, path, updates)
+        except FileNotFoundError:
+            _log(f"REJECTED update {path}: file not found", level="error")
+            raise HTTPException(404, f"File not found: {path}")
+        except ValueError as exc:
+            _log(f"REJECTED update {path}: {exc}", level="error")
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            _log(f"REJECTED update {path}: {type(exc).__name__}: {exc}", level="error")
+            traceback.print_exc()
+            raise HTTPException(400, f"Could not update {os.path.basename(path)}: {exc}")
+        tok = f"{token}/" if token else ""
+        scan_url = f"/{tok}{handle}/data.ome.zarr"
+        _log(f"updated {os.path.basename(path)}: {updates or '(rebuild)'}")
+        warnings = list(getattr(get_mapper(handle), "warnings", []) or [])
+        return {"handle": handle, "scan_url": scan_url, "warnings": warnings}
 
     @app.get("/events")
     def list_events() -> dict:
@@ -246,7 +350,7 @@ def create_app(
             ).hexdigest()[:16]
         with _registry_lock:
             mapper = _registry.pop(handle, None)
-            path = _registry_paths.pop(handle, "")
+            path = _registry_settings.pop(handle, {}).get("path", "")
         if mapper is None:
             raise HTTPException(404, f"Unknown handle: {handle}")
         close = getattr(mapper, "close", None)
@@ -296,7 +400,7 @@ def create_app(
             # /user/<name>/zarr/) shows the management page rather than a bare
             # 401/404 — same trust model as /open and /status.
             return status_page()
-        if full_path in ("health", "open", "files", "close", "status", "events"):
+        if full_path in ("health", "open", "update", "files", "close", "status", "events"):
             # belt-and-suspenders — FastAPI should route these before the catch-all
             return Response(status_code=404)
 

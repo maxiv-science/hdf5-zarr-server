@@ -20,7 +20,69 @@ function viewerLinks(scanUrl) {
   };
 }
 
+function chunkHint(levels, aggregating) {
+  // levels[0] carries physical vs served chunk shape (see /files). Show the
+  // "physical → served" transform when aggregation is on, else just the chunks.
+  const l = levels && levels[0];
+  if (!l) return "";
+  const phys = "[" + l.physical_chunks.join(",") + "]";
+  const served = "[" + l.served_chunks.join(",") + "]";
+  return aggregating && served !== phys
+    ? "chunks " + phys + " → served " + served
+    : "chunks " + phys;
+}
+
+function fillSettings(node, f) {
+  const s = f.settings || {};
+  const on = s.target_chunk_mb != null;
+  const aggOn = node.querySelector(".agg-on");
+  const aggMb = node.querySelector(".agg-mb");
+  const pix = node.querySelector(".pix");
+  const dpath = node.querySelector(".dpath");
+  const hint = node.querySelector(".chunk-hint");
+  aggOn.checked = on;
+  if (on) aggMb.value = s.target_chunk_mb;
+  aggMb.disabled = !on;
+  pix.value = s.pixel_size_um != null ? s.pixel_size_um : "";
+  dpath.value = s.data_path || "";
+  hint.textContent = chunkHint(f.levels, on);
+  aggOn.onchange = () => { aggMb.disabled = !aggOn.checked; };
+
+  node.querySelector(".apply").onclick = async ev => {
+    const btn = ev.currentTarget;
+    const note = node.querySelector(".apply-note");
+    const body = {
+      handle: f.handle,
+      path: f.path,
+      // The form is the full desired state, so all three are always sent
+      // (null = off / auto), not a partial merge.
+      target_chunk_mb: aggOn.checked ? parseFloat(aggMb.value) || null : null,
+      pixel_size_um: pix.value.trim() ? parseFloat(pix.value) : null,
+      data_path: dpath.value.trim() || null
+    };
+    btn.disabled = true;
+    note.textContent = "applying…";
+    try {
+      const resp = await fetch("update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (!resp.ok) throw new Error((await resp.json()).detail || resp.status);
+      note.textContent = "applied — reopen the viewer to see changes";
+    } catch (e) {
+      note.textContent = "failed: " + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
 async function refreshFiles() {
+  // Don't clobber a card the user is editing: skip the re-render (which rebuilds
+  // the list wholesale) while any settings panel is open. Events still refresh.
+  if (document.querySelector("#list .settings[open]")) return;
+
   const r = await fetch("files");
   const { files } = await r.json();
   const list = document.getElementById("list");
@@ -47,6 +109,8 @@ async function refreshFiles() {
       warn.hidden = false;
       warn.innerHTML = f.warnings.map(w => "⚠️ " + w).join("<br>");
     }
+
+    fillSettings(node, f);
     list.appendChild(node);
   }
 

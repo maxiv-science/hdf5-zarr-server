@@ -28,6 +28,25 @@
       <button class="stop">stop serving</button>
     </div>
     <div class="warn" hidden></div>
+    <details class="settings">
+      <summary>settings</summary>
+      <div class="settings-body">
+        <label class="agg">
+          <input type="checkbox" class="agg-on" />
+          Aggregate small chunks &mdash; target
+          <input type="number" class="agg-mb" min="0.1" step="0.5" value="4" /> MB
+        </label>
+        <div class="chunk-hint"></div>
+        <label>Pixel size
+          <input type="number" class="pix" step="any" min="0" placeholder="auto" /> &micro;m</label>
+        <label>Data path
+          <input type="text" class="dpath" placeholder="auto (e.g. exchange/data)" /></label>
+        <div class="settings-actions">
+          <button class="apply">Apply</button>
+          <span class="apply-note"></span>
+        </div>
+      </div>
+    </details>
   </div>
 </template>
 

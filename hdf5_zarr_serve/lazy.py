@@ -38,25 +38,43 @@ from .h5meta import (
     _downscale_factor_from_key,
     _hdf5_compressor,
     _physical_sources,
+    chunk_factor_for_target,
     find_data_path,
     resolve_pixel_size,
 )
 
 
 class _Level:
-    """One pyramid level: zarr metadata + the physical-subfile lookup table."""
+    """One pyramid level: zarr metadata + the physical-subfile lookup table.
 
-    __slots__ = ("ds_key", "zarray_json", "chunk_shape", "z_starts", "sources", "compressor")
+    ``chunk_shape`` is always the *physical* HDF5 chunk shape (used by
+    ``_resolve`` for byte-offset lookups). ``factor`` is the per-axis chunk
+    aggregation applied when serving: (1,1,1) means chunks are served verbatim
+    (their stored, possibly-compressed bytes); factor > 1 means the served
+    ("logical") chunk is ``chunk_shape x factor`` physical chunks, assembled on
+    the fly and served raw (``.zarray`` advertises ``compressor: null``).
+    """
+
+    __slots__ = (
+        "ds_key", "zarray_json", "chunk_shape", "z_starts", "sources",
+        "compressor", "factor", "shape", "dtype",
+    )
 
     def __init__(self, ds_key: str, zarray_json: str, chunk_shape: tuple,
                  z_starts: list[int], sources: list[tuple[int, str, str]],
-                 compressor: Optional[dict] = None):
+                 compressor: Optional[dict] = None,
+                 factor: tuple[int, int, int] = (1, 1, 1),
+                 shape: Optional[tuple[int, int, int]] = None,
+                 dtype: Optional[np.dtype] = None):
         self.ds_key = ds_key
         self.zarray_json = zarray_json
-        self.chunk_shape = chunk_shape
+        self.chunk_shape = chunk_shape   # physical HDF5 chunk shape
         self.z_starts = z_starts    # sorted global z element offsets, for bisect
         self.sources = sources      # [(z_start, abs_path, dset_name), ...] same order
-        self.compressor = compressor  # numcodecs dict advertised in .zarray, or None
+        self.compressor = compressor  # stored-chunk codec (also the served codec when factor==1)
+        self.factor = factor        # per-axis chunk aggregation (1,1,1) = verbatim
+        self.shape = shape          # global array shape (for ragged-edge clamping)
+        self.dtype = dtype          # numpy dtype (for assembling aggregated blocks)
 
 
 def _is_contiguous(h5_path: str, ds_key: str) -> bool:
@@ -76,21 +94,23 @@ def _is_contiguous(h5_path: str, ds_key: str) -> bool:
 
 
 def _discover_candidates(
-    h5_path: str, data_path: Optional[str], config: dict
+    h5_path: str, data_path: Optional[str], config: dict,
+    pixel_size_override: Optional[float] = None,
 ) -> tuple[list[tuple[int, str]], float, list[str]]:
     """Return ([(factor, ds_key), ...] ascending, pixel_um, warnings).
 
     Pyramid level candidates come from the naming convention (<data_path>_NN
-    siblings); voxel size from auto-detected pixel-size heuristics. If no
-    pixel size can be determined the volume is still served with a 1 µm
-    placeholder (viewable, but measurements/scale bars are not physical) and
-    a warning is recorded — shown in the /open response and server log.
+    siblings); voxel size from *pixel_size_override* (metres) when given, else
+    auto-detected pixel-size heuristics. If no pixel size can be determined the
+    volume is still served with a 1 µm placeholder (viewable, but
+    measurements/scale bars are not physical) and a warning is recorded —
+    shown in the /open response and server log.
     """
     warnings: list[str] = []
     if data_path is None:
         data_path = find_data_path(h5_path, config["hdf5"]["data_paths"])
         print(f"[lazy] auto-detected data_path: {data_path}", flush=True)
-    pixel_size = resolve_pixel_size(h5_path, None, config)
+    pixel_size = resolve_pixel_size(h5_path, pixel_size_override, config)
     if pixel_size is None:
         warnings.append(
             "Pixel size could not be determined — using a 1 µm placeholder. Add a " \
@@ -143,8 +163,15 @@ def _make_zattrs(kept: list[tuple[int, str]], pixel_um: float) -> dict:
     }
 
 
-def _build_level(h5_path: str, ds_key: str) -> _Level:
-    """Resolve one level's physical sources and build its zarr array metadata."""
+def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Level:
+    """Resolve one level's physical sources and build its zarr array metadata.
+
+    ``target_chunk_bytes`` > 0 enables chunk aggregation: the served grid is the
+    physical grid coarsened so each logical chunk is ~target_chunk_bytes. When
+    it kicks in (factor > 1) the served chunks are assembled on the fly and
+    served raw, so ``.zarray`` advertises ``compressor: null``; when it doesn't
+    (factor == 1) chunks are served verbatim with their stored codec.
+    """
     with h5py.File(h5_path, "r") as f:
         ds = f[ds_key]
         global_shape = list(ds.shape)
@@ -160,7 +187,7 @@ def _build_level(h5_path: str, ds_key: str) -> _Level:
     z0, fpath0, dset0 = sources[0]
     with h5py.File(fpath0, "r") as f:
         leaf = f[dset0]
-        chunk_shape = leaf.chunks
+        chunk_shape = tuple(leaf.chunks)
         dtype = leaf.dtype
         compressor = _hdf5_compressor(leaf)
 
@@ -172,12 +199,27 @@ def _build_level(h5_path: str, ds_key: str) -> _Level:
                 f"not a multiple of chunk_z={chunk_z} — chunks would straddle subfiles"
             )
 
+    factor = chunk_factor_for_target(chunk_shape, np.dtype(dtype).itemsize, target_chunk_bytes)
+    # Cap per axis at the number of physical chunks on that axis
+    caps = [max(1, -(-g // c)) for g, c in zip(global_shape, chunk_shape)]  # ceil(g/c)
+    factor = (min(factor[0], caps[0]), min(factor[1], caps[1]), min(factor[2], caps[2]))
+    if factor == (1, 1, 1):
+        served_chunks = list(chunk_shape)
+        served_compressor = compressor           # verbatim → stored codec
+    else:
+        # aggregated chunk = integer multiple of physical chunk;
+        # the ragged last chunk on each axis is served at full chunk shape,
+        # padded with fill_value beyond the array (zarr edge-chunk semantics).
+        # Assembled blocks are served raw, so advertise no compressor.
+        served_chunks = [c * f for c, f in zip(chunk_shape, factor)]
+        served_compressor = None
+
     zarray = {
         "zarr_format": 2,
         "shape": global_shape,
-        "chunks": list(chunk_shape),
+        "chunks": served_chunks,
         "dtype": np.dtype(dtype).str,
-        "compressor": compressor,
+        "compressor": served_compressor,
         "fill_value": 0,
         "order": "C",
         "filters": None,
@@ -185,10 +227,13 @@ def _build_level(h5_path: str, ds_key: str) -> _Level:
     return _Level(
         ds_key=ds_key,
         zarray_json=json.dumps(zarray),
-        chunk_shape=tuple(chunk_shape),
+        chunk_shape=chunk_shape,
         z_starts=[s[0] for s in sources],
         sources=sources,
         compressor=compressor,
+        factor=factor,
+        shape=tuple(global_shape),
+        dtype=np.dtype(dtype),
     )
 
 
@@ -196,12 +241,15 @@ class LazyHdf5Mapper:
     """Dict-like zarr-key → bytes mapper backed directly by an HDF5 file."""
 
     def __init__(self, h5_path: str, data_path: Optional[str] = None,
-                 config: Optional[dict] = None):
+                 config: Optional[dict] = None, pixel_size: Optional[float] = None,
+                 target_chunk_bytes: int = 0):
         if config is None:
             config = load_config()
         self._h5_path = os.path.abspath(h5_path)
 
-        candidates, pixel_um, warnings = _discover_candidates(self._h5_path, data_path, config)
+        candidates, pixel_um, warnings = _discover_candidates(
+            self._h5_path, data_path, config, pixel_size_override=pixel_size
+        )
         self.warnings: list[str] = warnings
 
         # Build each candidate level, skipping any that can't be byte-served (contiguous/unchunked
@@ -211,7 +259,7 @@ class LazyHdf5Mapper:
             try:
                 if _is_contiguous(self._h5_path, ds_key):
                     raise ValueError("contiguous (unchunked) — no chunk index to serve")
-                self._levels.append(_build_level(self._h5_path, ds_key))
+                self._levels.append(_build_level(self._h5_path, ds_key, target_chunk_bytes))
                 kept.append((factor, ds_key))
             except ValueError as exc:
                 msg = f"Skipped pyramid level {ds_key}: {exc}"
@@ -306,30 +354,106 @@ class LazyHdf5Mapper:
         meta = self._meta.get(key)
         if meta is not None:
             return meta
-        path, offset, length, filter_mask = self._resolve(key)
-        data = os.pread(self._get_fd(path), length, offset)
-        if filter_mask:
-            data = self._normalize(key, data)
-        return data
+        level_str, _, chunk_str = key.partition("/")
+        try:
+            level_idx = int(level_str)
+            level = self._levels[level_idx]
+            cz, cy, cx = (int(c) for c in chunk_str.split("."))
+        except (ValueError, IndexError):
+            raise KeyError(key)
 
-    def _normalize(self, key: str, data: bytes) -> bytes:
-        """Re-encode a filter-skipped chunk so the wire matches the .zarray codec.
-
-        HDF5 compression filters can be optional: a chunk that didn't compress is 
-        stored raw with a nonzero per-chunk filter_mask. Zarr has no per-chunk
-        codec concept, so serving those bytes as-is makes the client's decoder
-        fail. Compress them here instead. (Our _hdf5_compressor only maps single-filter 
-        pipelines — blosc or gzip — so any nonzero mask means "the one compressor was skipped".)
-        """
-        level = self._levels[int(key.partition("/")[0])]
-        if level.compressor is None:
+        if level.factor == (1, 1, 1):
+            # Verbatim: serve the stored chunk bytes (possibly still compressed);
+            # the client decodes using the codec advertised in .zarray.
+            path, offset, length, filter_mask = self._resolve(key)
+            data = os.pread(self._get_fd(path), length, offset)
+            if filter_mask:
+                data = self._normalize(level, data)
             return data
+        # Aggregated: assemble many physical chunks into one served block.
+        return self._assemble(level, level_idx, cz, cy, cx)
+
+    def _codec(self, level: _Level):
+        """Cached numcodecs codec for a level's stored compressor."""
         codec = self._codec_cache.get(level.ds_key)
         if codec is None:
             import numcodecs
             codec = numcodecs.get_codec(level.compressor)
             self._codec_cache[level.ds_key] = codec
-        return bytes(codec.encode(data))
+        return codec
+
+    def _normalize(self, level: _Level, data: bytes) -> bytes:
+        """Re-encode a filter-skipped chunk so the wire matches the .zarray codec.
+
+        HDF5 compression filters can be optional: a chunk that didn't compress is
+        stored raw with a nonzero per-chunk filter_mask. Zarr has no per-chunk
+        codec concept, so serving those bytes as-is makes the client's decoder
+        fail. Compress them here instead. (Our _hdf5_compressor only maps
+        single-filter pipelines — blosc or gzip — so any nonzero mask means "the
+        one compressor was skipped".)
+        """
+        if level.compressor is None:
+            return data
+        return bytes(self._codec(level).encode(data))
+
+    def _read_physical_chunk(self, level: _Level, level_idx: int,
+                             cz: int, cy: int, cx: int) -> "Optional[np.ndarray]":
+        """Decoded array for one *physical* chunk, or None if unallocated (sparse)."""
+        try:
+            path, offset, length, filter_mask = self._resolve(f"{level_idx}/{cz}.{cy}.{cx}")
+        except KeyError:
+            return None  # unallocated → caller leaves the fill_value (0)
+        raw = os.pread(self._get_fd(path), length, offset)
+        if level.compressor is None or filter_mask:
+            buf = raw  # uncompressed dataset, or a filter-skipped raw chunk
+        else:
+            buf = self._codec(level).decode(raw)
+        return np.frombuffer(buf, dtype=level.dtype).reshape(level.chunk_shape)
+
+    def _assemble(self, level: _Level, level_idx: int, Lz: int, Ly: int, Lx: int) -> bytes:
+        """Build one aggregated (logical) chunk by reading + placing the
+        physical chunks that tile it; serve raw (.zarray advertises compressor:null).
+
+        The aggregated chunk is exactly ``factor`` physical chunks per axis, so
+        it tiles cleanly. It is emitted at **full** chunk shape (physical ×
+        factor) — including any part beyond the array edge, left as fill_value —
+        because zarr clients decode a present chunk to the full chunk shape and
+        trim it themselves. Physical chunks beyond the array simply don't exist
+        (``_resolve`` → KeyError → ``None`` → stay fill). Each physical chunk is
+        resolved independently, which also makes VDS-subfile boundaries a
+        non-issue (a block may span two subfiles).
+        """
+        pz, py, px = level.chunk_shape
+        fz, fy, fx = level.factor
+        gz, gy, gx = level.shape
+        if min(Lz, Ly, Lx) < 0 or Lz * pz * fz >= gz or Ly * py * fy >= gy or Lx * px * fx >= gx:
+            raise KeyError(f"{level_idx}/{Lz}.{Ly}.{Lx}")
+        block = np.zeros((pz * fz, py * fy, px * fx), dtype=level.dtype)
+        base_z, base_y, base_x = Lz * fz, Ly * fy, Lx * fx  # first physical chunk index
+
+        for i in range(fz):
+            for j in range(fy):
+                for k in range(fx):
+                    arr = self._read_physical_chunk(
+                        level, level_idx, base_z + i, base_y + j, base_x + k
+                    )
+                    if arr is None:
+                        continue  # unallocated / beyond array → leave fill (0)
+                    block[i * pz:(i + 1) * pz, j * py:(j + 1) * py, k * px:(k + 1) * px] = arr
+        return block.tobytes()
+
+    def level_summary(self) -> list[dict]:
+        """Per-level physical vs served chunk shape — for the status page UI."""
+        out = []
+        for idx, lvl in enumerate(self._levels):
+            out.append({
+                "level": idx,
+                "shape": list(lvl.shape) if lvl.shape else None,
+                "physical_chunks": list(lvl.chunk_shape),
+                "served_chunks": [c * f for c, f in zip(lvl.chunk_shape, lvl.factor)],
+                "factor": list(lvl.factor),
+            })
+        return out
 
     def close(self) -> None:
         with self._h5_lock:

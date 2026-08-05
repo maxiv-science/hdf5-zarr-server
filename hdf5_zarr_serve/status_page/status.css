@@ -139,6 +139,86 @@ button.stop:hover {
   font-size: 0.85em;
 }
 
+.settings {
+  margin-top: 0.7em;
+  font-size: 0.86em;
+}
+.settings > summary {
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+  width: fit-content;
+}
+.settings > summary:hover {
+  color: var(--accent);
+}
+.settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55em;
+  margin-top: 0.7em;
+  padding-top: 0.7em;
+  border-top: 1px solid var(--border);
+}
+.settings-body label {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  flex-wrap: wrap;
+  color: var(--muted);
+}
+.settings-body input[type="number"],
+.settings-body input[type="text"] {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-page);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.2em 0.4em;
+}
+.settings-body input[type="number"] {
+  width: 5em;
+}
+.settings-body input[type="text"].dpath {
+  width: 16em;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.chunk-hint {
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  margin-left: 1.7em;
+}
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.7em;
+  margin-top: 0.2em;
+}
+.settings-actions button.apply {
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 0.3em 0.9em;
+  cursor: pointer;
+}
+.settings-actions button.apply:hover {
+  background: var(--accent);
+  color: var(--bg-card);
+}
+.settings-actions button.apply:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.apply-note {
+  color: var(--muted);
+  font-size: 0.92em;
+}
+
 #empty {
   color: var(--muted);
   text-align: center;

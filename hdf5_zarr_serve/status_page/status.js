@@ -2,7 +2,7 @@
 // this page's own URL, so it works unchanged behind a proxy path prefix) and
 // renders served-file cards + a recent-activity log.
 
-function viewerLinks(scanUrl) {
+function viewerLinks(scanUrl, nLevels) {
   // scanUrl e.g. "/<token>/<handle>/data.ome.zarr". The viewer proxy paths
   // are siblings of this page's own path (…/volume-explorer/ next to
   // …/zarr/ or …/zarr/status), hence the '../'. Mirrors the URL formats
@@ -12,9 +12,13 @@ function viewerLinks(scanUrl) {
     layers: [{ type: "image", source: "zarr2://" + zarrFull, name: scanUrl }],
     layout: "4panel"
   });
+  const veBase = "../volume-explorer/?src=" + encodeURIComponent(zarrFull);
+  // use volume-explorer ?scale=N to force coarsest pyramid level to be served
+  const coarsest = nLevels > 1 ? nLevels - 1 : 0;
   return {
     data: zarrFull,
-    ve: "../volume-explorer/?src=" + encodeURIComponent(zarrFull),
+    ve: veBase,
+    veCoarsest: veBase + "&scale=" + coarsest,
     ng: "../neuroglancer/#!" + encodeURIComponent(state),
     itk: "../itk-vtk-viewer/?image=" + encodeURIComponent(zarrFull)
   };
@@ -184,13 +188,22 @@ async function refreshFiles() {
     node.querySelector(".card").dataset.handle = f.handle;
     node.querySelector(".path").textContent = f.path;
 
-    const links = viewerLinks(f.scan_url);
+    const nLevels = (f.info && f.info.n_levels) || 0;
+    const links = viewerLinks(f.scan_url, nLevels);
     const dataLink = node.querySelector(".data");
     dataLink.href = links.data;
     dataLink.textContent = links.data;
     node.querySelector(".ve").href = links.ve;
     node.querySelector(".ng").href = links.ng;
     node.querySelector(".itk").href = links.itk;
+    // "coarsest" escape-hatch link: only meaningful when there's >1 level.
+    const veCoarsest = node.querySelector(".ve-coarsest");
+    if (nLevels > 1) {
+      veCoarsest.href = links.veCoarsest;
+      veCoarsest.hidden = false;
+    } else {
+      veCoarsest.hidden = true;
+    }
 
     node.querySelector(".stop").dataset.handle = f.handle;
 

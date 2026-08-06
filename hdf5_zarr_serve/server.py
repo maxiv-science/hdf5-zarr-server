@@ -381,6 +381,22 @@ def create_app(
         StaticFiles(directory=_STATUS_PAGE_DIR),
         name="status-assets",
     )
+
+    def _asset_hash(name: str) -> str:
+        """Short content hash of a status_page asset, used as a cache-busting
+        ?v= query. Because it changes if the file's bytes change, a rebuilt
+        image always serves a *new* URL for changed JS/CSS — so browser and
+        proxy caches (jupyter-server-proxy / CHP set aggressive caching on
+        StaticFiles' ETag/Last-Modified) can never pin a stale copy.
+        """
+        try:
+            data = open(os.path.join(_STATUS_PAGE_DIR, name), "rb").read()
+            return hashlib.sha256(data).hexdigest()[:8]
+        except OSError:
+            return "0"
+
+    _css_v = _asset_hash("status.css")
+    _js_v = _asset_hash("status.js")
     _status_html = open(os.path.join(_STATUS_PAGE_DIR, "status.html")).read()
     # The page can be requested from several different paths (/, /status, and
     # both again behind a proxy prefix like .../zarr/), so its asset hrefs
@@ -388,9 +404,14 @@ def create_app(
     # relative "status.css" would 404 when the page loads at "/" (no trailing
     # segment to make relative-to). Point them at the fixed mount instead, but
     # keep that reference itself relative (leading "./", not "/status-assets/
-    # …") so it still works behind an arbitrary proxy prefix.
-    _status_html = _status_html.replace('href="status.css"', 'href="./status-assets/status.css"')
-    _status_html = _status_html.replace('src="status.js"', 'src="./status-assets/status.js"')
+    # …") so it still works behind an arbitrary proxy prefix. The ?v=<hash>
+    # busts caches whenever the asset changes (see _asset_hash).
+    _status_html = _status_html.replace(
+        'href="status.css"', f'href="./status-assets/status.css?v={_css_v}"'
+    )
+    _status_html = _status_html.replace(
+        'src="status.js"', f'src="./status-assets/status.js?v={_js_v}"'
+    )
 
     @app.get("/status")
     def status_page() -> Response:
@@ -403,7 +424,11 @@ def create_app(
         rewritten here (see above) so the same HTML works whether this page
         loads from /, /status, or behind a proxy prefix.
         """
-        return Response(content=_status_html, media_type="text/html")
+        return Response(
+            content=_status_html,
+            media_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/{full_path:path}")
     def read_chunk(full_path: str) -> Response:

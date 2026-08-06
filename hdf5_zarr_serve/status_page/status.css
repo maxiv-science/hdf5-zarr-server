@@ -69,9 +69,11 @@ code {
 }
 .path {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.85em;
-  word-break: break-all;
-  margin-bottom: 0.3em;
+  font-size: 0.9em;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  margin-bottom: 0.35em;
   color: var(--fg);
 }
 .data {
@@ -180,17 +182,17 @@ button.stop:hover {
   width: 5em;
 }
 .settings-body input[type="text"].dpath {
-  width: 16em;
+  width: 12em;
   max-width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-.settings-actions {
+.edit-row {
   display: flex;
   align-items: center;
-  gap: 0.7em;
-  margin-top: 0.2em;
+  gap: 1em;
+  flex-wrap: wrap;
 }
-.settings-actions button.apply {
+.edit-row button.apply {
   font: inherit;
   font-weight: 600;
   color: var(--accent);
@@ -200,11 +202,11 @@ button.stop:hover {
   padding: 0.3em 0.9em;
   cursor: pointer;
 }
-.settings-actions button.apply:hover {
+.edit-row button.apply:hover {
   background: var(--accent);
   color: var(--bg-card);
 }
-.settings-actions button.apply:disabled {
+.edit-row button.apply:disabled {
   opacity: 0.5;
   cursor: default;
 }
@@ -300,25 +302,19 @@ button.stop:hover {
   outline-offset: 2px;
 }
 
-.edit-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6em;
-  margin-bottom: 1em;
-  padding-bottom: 0.9em;
-  border-bottom: 1px solid var(--border);
-}
-
 /* Per-level details table */
 table.levels {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.85em;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  margin-top: 1em;
+  padding-top: 0.9em;
+  border-top: 1px solid var(--border);
 }
 table.levels th,
 table.levels td {
-  text-align: left;
+  text-align: center;
   padding: 0.3em 0.6em;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;

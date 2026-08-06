@@ -15,13 +15,16 @@ import os
 import sys
 
 
+_ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_page", "icons")
+
+
 def _pkg_icon(name: str) -> str:
-    candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    candidate = os.path.join(_ICON_DIR, name)
     return candidate if os.path.exists(candidate) else ""
 
 
 def _icon_path() -> str:
-    return _pkg_icon("zarr-icon.svg")
+    return _pkg_icon("zarr.svg")
 
 
 def setup_zarr():
@@ -92,7 +95,7 @@ def setup_volume_explorer():
         "new_browser_tab": False,
         "launcher_entry": {"enabled": True, "title": "Volume Explorer"},
     }
-    icon = _pkg_icon("volume-explorer-icon.svg") or _icon_path()
+    icon = _pkg_icon("volume-explorer.svg") or _icon_path()
     if icon:
         entry["launcher_entry"]["icon_path"] = icon
     return entry
@@ -139,7 +142,7 @@ def setup_neuroglancer():
         "new_browser_tab": False,
         "launcher_entry": {"enabled": True, "title": "Neuroglancer"},
     }
-    icon = _pkg_icon("neuroglancer-icon.svg")
+    icon = _pkg_icon("neuroglancer.svg")
     if icon:
         entry["launcher_entry"]["icon_path"] = icon
     return entry
@@ -157,7 +160,7 @@ def setup_itk_vtk_viewer():
     itk-vtk-viewer switches to ImJoy-plugin mode inside any iframe (window.self !== window.top) 
     and ignores URL params, hence open in new_browser_tab.
     """
-    return {
+    entry = {
         "command": [
             "itk-vtk-viewer",
             "--port", "{port}",
@@ -167,4 +170,8 @@ def setup_itk_vtk_viewer():
         "new_browser_tab": True,
         "launcher_entry": {"enabled": True, "title": "ITK/VTK Viewer"},
     }
+    icon = _pkg_icon("itk-vtk-viewer.svg")
+    if icon:
+        entry["launcher_entry"]["icon_path"] = icon
+    return entry
 

@@ -55,7 +55,7 @@ Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"
 include = ["hdf5_zarr_serve*"]
 
 [tool.setuptools.package-data]
-hdf5_zarr_serve = ["defaults.yaml", "*.svg", "status_page/*", "status_page/icons/*"]
+hdf5_zarr_serve = ["defaults.yaml", "status_page/*", "status_page/icons/*"]
 
 [tool.ruff]
 line-length = 100

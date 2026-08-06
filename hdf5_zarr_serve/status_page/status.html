@@ -31,7 +31,8 @@
         <img src="./status-assets/icons/volume-explorer.svg" alt="" />Volume Explorer</a>
       <a class="ng" target="_blank" rel="noopener">
         <img src="./status-assets/icons/neuroglancer.svg" alt="" />Neuroglancer</a>
-      <a class="itk" target="_blank" rel="noopener">ITK/VTK Viewer</a>
+      <a class="itk" target="_blank" rel="noopener">
+        <img src="./status-assets/icons/itk-vtk-viewer.svg" alt="" />ITK/VTK Viewer</a>
       <button class="stop">stop serving</button>
     </div>
     <div class="warn" hidden></div>
@@ -39,20 +40,18 @@
       <summary>details &amp; settings</summary>
       <div class="settings-body">
 
-        <!-- Each editable field shows the value currently in effect and is
-             where a new one is set (one component, per requirement 5). -->
-        <div class="edit-grid">
+        <!-- Each field shows the value currently in effect and is where a new
+             one is set. Aggregation is active whenever its box has a value
+             (empty = off) -->
+        <div class="edit-row">
           <label>Data path
             <input type="text" class="dpath" placeholder="auto (e.g. exchange/data)" /></label>
           <label>Pixel size
             <input type="number" class="pix" step="any" min="0" placeholder="auto" /> &micro;m</label>
-          <label class="agg">
-            <input type="checkbox" class="agg-on" /> Chunk aggregation target
-            <input type="number" class="agg-mb" min="1" step="1" value="4" /> MB</label>
-          <div class="settings-actions">
-            <button class="apply">Apply</button>
-            <span class="apply-note"></span>
-          </div>
+          <label>Chunk aggregation
+            <input type="number" class="agg-mb" min="1" step="1" placeholder="off" /> MB</label>
+          <button class="apply">Apply</button>
+          <span class="apply-note"></span>
         </div>
 
         <table class="levels">

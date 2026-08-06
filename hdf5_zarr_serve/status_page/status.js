@@ -96,8 +96,6 @@ function renderLevels(card, f, targetMb) {
 // that was the "Cannot set properties of null" bug).
 function wireSettings(card, f) {
   const s = f.settings || {};
-  const on = s.target_chunk_mb != null;
-  const aggOn = card.querySelector(".agg-on");
   const aggMb = card.querySelector(".agg-mb");
   const pix = card.querySelector(".pix");
   const dpath = card.querySelector(".dpath");
@@ -107,22 +105,16 @@ function wireSettings(card, f) {
   // actually resolved and is serving — so fall back to info for the display,
   // which is the value the user sees in the details and would edit from.
   const info = f.info || {};
-  aggOn.checked = on;
-  if (on) aggMb.value = s.target_chunk_mb;
-  aggMb.disabled = !on;
+  // Aggregation is active if the box has a value (empty = off).
+  aggMb.value = s.target_chunk_mb != null ? s.target_chunk_mb : "";
   const effPix = s.pixel_size_um != null ? s.pixel_size_um : info.pixel_size_um;
   pix.value = effPix != null ? effPix : "";
   dpath.value = s.data_path || info.data_path || "";
 
   // Integer MB only (the served-chunk size is still computed exactly from it).
-  const currentTarget = () => (aggOn.checked ? parseInt(aggMb.value, 10) || 0 : 0);
+  const currentTarget = () => (aggMb.value.trim() ? parseInt(aggMb.value, 10) || 0 : 0);
   renderLevels(card, f, currentTarget());
-  const reRender = () => {
-    aggMb.disabled = !aggOn.checked;
-    renderLevels(card, f, currentTarget());
-  };
-  aggOn.onchange = reRender;
-  aggMb.oninput = reRender;
+  aggMb.oninput = () => renderLevels(card, f, currentTarget());
 
   card.querySelector(".apply").onclick = async ev => {
     const btn = ev.currentTarget;
@@ -131,7 +123,8 @@ function wireSettings(card, f) {
       handle: f.handle,
       path: f.path,
       // Full desired state (null = off / auto), not a partial merge.
-      target_chunk_mb: aggOn.checked ? parseInt(aggMb.value, 10) || null : null,
+      // Aggregation: a value in the box = on; empty = off.
+      target_chunk_mb: aggMb.value.trim() ? parseInt(aggMb.value, 10) || null : null,
       pixel_size_um: pix.value.trim() ? parseFloat(pix.value) : null,
       data_path: dpath.value.trim() || null
     };
@@ -171,20 +164,27 @@ function focusHashCard() {
 }
 
 async function refreshFiles() {
-  // Don't clobber a card the user is editing: skip the re-render (which rebuilds
-  // the list wholesale) while any settings panel is open. Events still refresh.
-  if (document.querySelector("#list .settings[open]")) return;
-
   const r = await fetch("files");
   const { files } = await r.json();
   const list = document.getElementById("list");
   const tpl = document.getElementById("file-card");
+
+  // Preserve UI state across the wholesale re-render: which cards have their
+  // details panel open, and whether one is mid-edit (an input focused).
+  const openHandles = new Set(
+    [...list.querySelectorAll(".card")].filter(c => c.querySelector(".settings[open]"))
+      .map(c => c.dataset.handle)
+  );
+  const editingHandle = document.activeElement?.closest?.(".card")?.dataset.handle;
+
   list.innerHTML = "";
   document.getElementById("empty").hidden = files.length > 0;
 
   for (const f of files) {
     const node = tpl.content.cloneNode(true);
     node.querySelector(".card").dataset.handle = f.handle;
+    if (openHandles.has(f.handle)) node.querySelector(".settings").open = true;
+    node.querySelector(".path").textContent = f.path;
     node.querySelector(".path").textContent = f.path;
 
     const nLevels = (f.info && f.info.n_levels) || 0;
@@ -264,6 +264,13 @@ function refresh() {
   refreshEvents();
 }
 
+// The background poll must not yank an input out from under the user mid-edit.
+function pollRefresh() {
+  const editing = document.activeElement?.closest?.("#list .settings");
+  if (!editing) refreshFiles();
+  refreshEvents();
+}
+
 // Standalone "Open" form: register an HDF5 file by path via /open, so the page
 // is fully self-serving (no JupyterLab extension needed to add a file).
 function initOpenForm() {
@@ -297,4 +304,4 @@ function initOpenForm() {
 
 initOpenForm();
 refresh();
-setInterval(refresh, 5000);
+setInterval(pollRefresh, 5000);

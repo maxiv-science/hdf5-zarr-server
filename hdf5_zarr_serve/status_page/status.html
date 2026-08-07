@@ -4,12 +4,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="stylesheet" href="status.css" />
 <h1>hdf5-zarr-serve</h1>
-<p class="sub">Currently served files &mdash; open one in a viewer, or stop serving it.</p>
+<p class="sub">Serve an HDF5 file as OME-Zarr, then open it in a viewer, adjust settings, or stop it.</p>
+
+<form id="open-form">
+  <input id="open-path" type="text"
+         placeholder="Absolute path to an HDF5 file" />
+  <button type="submit">Open</button>
+  <span id="open-note"></span>
+</form>
 
 <div id="list"></div>
 <p id="empty" hidden>
-  No files are currently being served. Right-click a <code>*_recon.h5</code>
-  file in JupyterLab to open one.
+  No files are being served yet. Paste an HDF5 file path above and press
+  <strong>Open</strong> &mdash; or right-click a <code>*_recon.h5</code> file in JupyterLab.
 </p>
 
 <h2>Recent activity</h2>
@@ -24,10 +31,39 @@
         <img src="./status-assets/icons/volume-explorer.svg" alt="" />Volume Explorer</a>
       <a class="ng" target="_blank" rel="noopener">
         <img src="./status-assets/icons/neuroglancer.svg" alt="" />Neuroglancer</a>
-      <a class="itk" target="_blank" rel="noopener">ITK/VTK Viewer</a>
+      <a class="itk" target="_blank" rel="noopener">
+        <img src="./status-assets/icons/itk-vtk-viewer.svg" alt="" />ITK/VTK Viewer</a>
       <button class="stop">stop serving</button>
     </div>
     <div class="warn" hidden></div>
+    <details class="settings">
+      <summary>details &amp; settings</summary>
+      <div class="settings-body">
+
+        <!-- Each field shows the value currently in effect and is where a new
+             one is set. Aggregation is active whenever its box has a value
+             (empty = off) -->
+        <div class="edit-row">
+          <label>Data path
+            <input type="text" class="dpath" placeholder="auto (e.g. exchange/data)" /></label>
+          <label>Pixel size
+            <input type="number" class="pix" step="any" min="0" placeholder="auto" /> &micro;m</label>
+          <label>Chunk aggregation
+            <input type="number" class="agg-mb" min="1" step="1" placeholder="off" /> MB</label>
+          <button class="apply">Apply</button>
+          <span class="apply-note"></span>
+        </div>
+
+        <table class="levels">
+          <thead>
+            <tr><th>level</th><th>shape (z,y,x)</th><th>stored chunk</th>
+                <th>served chunk</th><th>size</th><th>dtype</th>
+                <th>compression</th><th>servable</th></tr>
+          </thead>
+          <tbody class="levels-body"></tbody>
+        </table>
+      </div>
+    </details>
   </div>
 </template>
 

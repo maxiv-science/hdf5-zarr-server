@@ -93,9 +93,27 @@ Options:
   --cors_origins STR   Comma-separated allowed CORS origins (default: *)
   --config       FILE  YAML config override file
 
-POST /open   {"path": "/abs/scan_recon.h5"}   -> {"handle", "scan_url"}
-GET  /<token>/<handle>/data.ome.zarr/…        -> zarr v2 chunks/metadata
+POST /open    {"path": "/abs/scan_recon.h5"}           -> {"handle", "scan_url"}
+POST /update  {"path"|"handle", target_chunk_mb?,      -> {"handle", "scan_url", "warnings"}
+               pixel_size_um?, data_path?}
+GET   /<token>/<handle>/data.ome.zarr/…               -> zarr v2 chunks/metadata
+GET   /status                                         -> management page (served files, viewers, settings)
 ```
+
+## Per-file settings (`/update` and the status page)
+
+A file is registered once, its tunables are changed in place with `POST /update`. 
+The `/status` page exposes these per file next to "stop serving":
+
+- **`target_chunk_mb`** — **chunk aggregation** for data stored with small
+  chunks viewers send many tiny HTTP requests which is very inefficient. 
+  The server groups whole physical chunks (i.e. the chunks saved on disk) into one 
+  served chunk of ~this size, assembled on the fly (**off** by default; a server-wide 
+  default can be set with `HDF5_ZARR_TARGET_CHUNK_MB`). Data already at or above target 
+  are left uneffected.
+- **`pixel_size_um`** — override the voxel size when auto-detection is wrong or
+  missing (a file with no detectable pixel size still opens, with a 1 µm placeholder).
+- **`data_path`** — override which HDF5 dataset is served as the volume.
 
 ## Configuration (`defaults.yaml`)
 

@@ -2,7 +2,7 @@
 // this page's own URL, so it works unchanged behind a proxy path prefix) and
 // renders served-file cards + a recent-activity log.
 
-function viewerLinks(scanUrl, nLevels) {
+function viewerLinks(scanUrl) {
   // scanUrl e.g. "/<token>/<handle>/data.ome.zarr". The viewer proxy paths
   // are siblings of this page's own path (…/volume-explorer/ next to
   // …/zarr/ or …/zarr/status), hence the '../'. Mirrors the URL formats
@@ -12,9 +12,7 @@ function viewerLinks(scanUrl, nLevels) {
     layers: [{ type: "image", source: "zarr2://" + zarrFull, name: scanUrl }],
     layout: "4panel"
   });
-  // use volume-explorer ?scale=N to force coarsest pyramid level to be served
-  let ve = "../volume-explorer/?src=" + encodeURIComponent(zarrFull);
-  if (nLevels > 1) ve += "&scale=" + (nLevels - 1);
+  const ve = "../volume-explorer/?src=" + encodeURIComponent(zarrFull) + "&scale=last";
   return {
     data: zarrFull,
     ve: ve,
@@ -187,8 +185,7 @@ async function refreshFiles() {
     node.querySelector(".path").textContent = f.path;
     node.querySelector(".path").textContent = f.path;
 
-    const nLevels = (f.info && f.info.n_levels) || 0;
-    const links = viewerLinks(f.scan_url, nLevels);
+    const links = viewerLinks(f.scan_url);
     const dataLink = node.querySelector(".data");
     dataLink.href = links.data;
     dataLink.textContent = links.data;

@@ -4,7 +4,7 @@ Serve HDF5 CT reconstruction pyramids as [OME-Zarr](https://ngff.openmicroscopy.
 
 CT pipelines produce large HDF5 reconstruction datasets, though many 3-D viewers expect local [OME-Zarr](https://ngff.openmicroscopy.org/) stores or over HTTP.
 
-`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v2 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets are resolved on demand from the HDF5 chunk index (one B-tree probe per chunk, cached).
+`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v2 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets come from the HDF5 chunk index, which is read once per subfile in a background worker and cached on disk (`~/.cache/hdf5-zarr-serve/chunk-index`, or `$HDF5_ZARR_INDEX_CACHE`).
 
 For this to work effectively the HDF5 data must be chunked/tiled efficiently for 3D rendering (we currently use blocks of [128, 128, 128] at uint16 ~ 4 MB) and have pyramidal form (i.e. downscale levels).
 

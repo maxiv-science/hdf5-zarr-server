@@ -6,9 +6,7 @@ Config resolution:
      auto-discovered from the working directory)
 
 User config is shallow-merged onto defaults: only the keys you specify are
-overridden; everything else falls back to the packaged defaults.  Lists are
-replaced wholesale, not extended — so if you override pixel_size_sources you
-get exactly the list you wrote, not your list plus the defaults.
+overridden; everything else falls back to the packaged defaults.
 """
 
 from __future__ import annotations

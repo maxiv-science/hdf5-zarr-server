@@ -8,8 +8,9 @@ path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
     GET  /<token>/<handle>/data.ome.zarr/…   -> zarr v2 chunks/metadata
 
-Chunk byte offsets are resolved on demand from the HDF5 chunk index (one
-B-tree probe per chunk, cached) — nothing is pre-generated or copied.
+Chunk byte offsets come from each subfile's HDF5 chunk index, read whole in
+one pass on first use and cached on disk (see hdf5_zarr_serve.chunk_index) —
+no data is pre-generated or copied.
 Pyramid structure and pixel size are auto-detected from the HDF5 layout and
 config heuristics (see hdf5_zarr_serve.lazy).
 
@@ -41,6 +42,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from . import chunk_index
 from .config import load_config
 from .lazy import LazyHdf5Mapper
 
@@ -77,6 +79,12 @@ def create_app(
     # /open uses it; /update overrides per file. See LazyHdf5Mapper target_chunk_bytes.
     _DEFAULT_TARGET_MB = float(os.environ.get("HDF5_ZARR_TARGET_CHUNK_MB", "0") or 0)
 
+    # Build every level's chunk index in the background right after /open
+    # (coarsest first), so zooming in rarely waits on a cold index. See chunk_index.
+    _PREFETCH_INDEX = os.environ.get("HDF5_ZARR_PREFETCH_INDEX", "1").lower() not in (
+        "0", "off", "false", "no",
+    )
+
     # Recent-activity ring buffer for the /status page — this process has no
     # log file of its own (stdout goes to the Jupyter server's log, which this
     # sibling process can't read back), so opens/closes/warnings/rejections
@@ -110,12 +118,15 @@ def create_app(
         target_bytes = int(round((settings.get("target_chunk_mb") or 0) * 1024 * 1024))
         pixel_um = settings.get("pixel_size_um")
         pixel_m = pixel_um * 1e-6 if pixel_um else None
-        return LazyHdf5Mapper(
+        mapper = LazyHdf5Mapper(
             settings["path"],
             data_path=settings.get("data_path") or None,
             pixel_size=pixel_m,
             target_chunk_bytes=target_bytes,
         )
+        if _PREFETCH_INDEX:
+            mapper.start_index_prefetch()
+        return mapper
 
     def register_source(source_path: str, updates: dict | None = None) -> str:
         """Register an HDF5 file by absolute path; return its handle.
@@ -195,6 +206,7 @@ def create_app(
                     close()
             _registry.clear()
             _registry_settings.clear()
+        chunk_index.shutdown()
 
     app = FastAPI(title="hdf5-zarr-serve", docs_url=None, redoc_url=None, lifespan=_lifespan)
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")

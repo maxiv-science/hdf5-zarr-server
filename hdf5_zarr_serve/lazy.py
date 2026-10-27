@@ -1,10 +1,13 @@
 """Serve an HDF5 reconstruction directly as Zarr — no pre-built index required.
 
 ``LazyHdf5Mapper`` is a dict-like map (zarr key -> bytes) that resolves chunk
-byte offsets on demand from the HDF5 chunk index: one B-tree probe per chunk
-via ``get_chunk_info_by_coord``. Opening is therefore instant regardless of
-file size; the first request for each chunk pays one cheap index lookup,
-cached thereafter.
+byte offsets from the HDF5 chunk index. The first request touching a physical
+subfile reads that subfile's *whole* chunk index in one pass (``chunk_index``:
+``chunk_iter``, cached on disk); every lookup after that is an array index with
+no HDF5 call and no lock. Opening is instant regardless of file size.
+Per-chunk ``get_chunk_info_by_coord`` probes are kept only as a fallback for
+HDF5 builds without ``chunk_iter`` — they scan the index linearly, so each
+probe is O(n_chunks) (see ``chunk_index`` for measurements).
 
 Pyramid structure and voxel size are auto-detected via the config heuristics
 (hdf5.data_paths / hdf5.pixel_size_sources in defaults.yaml): the main 3-D
@@ -34,9 +37,11 @@ from typing import Optional
 import h5py
 import numpy as np
 
+from . import chunk_index
 from .config import load_config
 from .h5meta import (
     _downscale_factor_from_key,
+    _first_physical_source,
     _hdf5_compressor,
     _physical_sources,
     chunk_factor_for_target,
@@ -219,11 +224,11 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
                 "contiguous (unchunked) — no chunk index to serve", shape=global_shape
             )
 
-    # One VDS walk per level (opens the master + each subfile once). The first
-    # leaf's chunk shape is read here and reused for the contiguous/image-stack
-    # servability checks
-    sources = sorted(_physical_sources(h5_path, ds_key), key=lambda s: s[0])
-    z0, fpath0, dset0 = sources[0]
+    # Servability checks look at one leaf only, *before* the full VDS walk: the
+    # walk opens every subfile, and a skipped level (e.g. a 64-subfile
+    # image-stack full-res) would otherwise cost one remote open per subfile
+    # just to be thrown away.
+    _, fpath0, dset0 = _first_physical_source(h5_path, ds_key)
     with h5py.File(fpath0, "r") as f:
         leaf = f[dset0]
         leaf_chunks = leaf.chunks
@@ -238,6 +243,8 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
             shape=global_shape, chunks=chunk_shape,
         )
 
+    # One VDS walk per level (opens the master + each subfile once).
+    sources = sorted(_physical_sources(h5_path, ds_key), key=lambda s: s[0])
     chunk_z = chunk_shape[0]
     for z_start, fpath, _ in sources:
         if z_start % chunk_z != 0:
@@ -349,8 +356,19 @@ class LazyHdf5Mapper:
         self._dsets: dict[tuple[str, str], h5py.Dataset] = {}
         self._fds: dict[str, int] = {}
         self._h5_lock = threading.Lock()
+        # Fallback-path cache only (per-chunk probes); the index path needs none.
         self._offset_cache: dict[str, tuple[str, int, int, int]] = {}
         self._codec_cache: dict[str, object] = {}  # per-level numcodecs codec (filter-mask normalization)
+
+        # Whole-subfile chunk indexes, keyed (abs_path, dset_name). One Future
+        # per subfile so concurrent first requests (and the background
+        # prefetch) share a single build. Subfiles whose HDF5 lacks chunk_iter
+        # land in _probe_only and use per-chunk probes.
+        self._indexes: dict[tuple[str, str], chunk_index.ChunkIndex] = {}
+        self._index_futures: dict[tuple[str, str], object] = {}
+        self._index_guard = threading.Lock()
+        self._probe_only: set[tuple[str, str]] = set()
+        self._closed = threading.Event()
 
         for idx, level in enumerate(self._levels):
             za = json.loads(level.zarray_json)
@@ -363,9 +381,67 @@ class LazyHdf5Mapper:
 
     # ── chunk resolution ─────────────────────────────────────────────────────
 
+    def _get_index(self, fpath: str, dset_name: str) -> Optional[chunk_index.ChunkIndex]:
+        """The subfile's whole chunk index, building it on first use (blocks the
+        caller until ready). None if this HDF5 can't build one (no chunk_iter)."""
+        key = (fpath, dset_name)
+        idx = self._indexes.get(key)
+        if idx is not None or key in self._probe_only:
+            return idx
+        with self._index_guard:
+            fut = self._index_futures.get(key)
+            if fut is None:
+                fut = chunk_index.submit(fpath, dset_name)
+                self._index_futures[key] = fut
+        try:
+            idx, seconds, from_cache = fut.result()
+        except NotImplementedError as exc:
+            with self._index_guard:
+                if key not in self._probe_only:
+                    self._probe_only.add(key)
+                    print(f"[index] {os.path.basename(fpath)}: {exc}; "
+                          "falling back to per-chunk probes", flush=True)
+            return None
+        except BaseException:
+            # Transient (e.g. network) failure: forget the Future so the next
+            # request retries instead of failing forever.
+            with self._index_guard:
+                if self._index_futures.get(key) is fut:
+                    del self._index_futures[key]
+            raise
+        with self._index_guard:
+            if key not in self._indexes:
+                self._indexes[key] = idx
+                print(f"[index] {os.path.basename(fpath)}:{dset_name} "
+                      f"{idx.n_allocated} chunks {'loaded from cache' if from_cache else 'built'} "
+                      f"in {seconds:.1f}s", flush=True)
+        return idx
+
+    def start_index_prefetch(self) -> threading.Thread:
+        """Build every level's subfile indexes in the background, coarsest level
+        first (viewers open at the coarsest level and zoom in, so this tends to
+        finish a level before it is first needed).
+
+        One subfile at a time, so prefetch occupies at most one index worker and
+        on-demand builds for whatever the viewer is looking at right now never
+        queue behind it. Stops early when the mapper is closed (evicted).
+        """
+        def _run() -> None:
+            for level in reversed(self._levels):
+                for _, fpath, dset_name in level.sources:
+                    if self._closed.is_set():
+                        return
+                    try:
+                        self._get_index(fpath, dset_name)
+                    except Exception as exc:
+                        print(f"[index] prefetch {os.path.basename(fpath)} failed: {exc}",
+                              flush=True)
+        t = threading.Thread(target=_run, name="chunk-index-prefetch", daemon=True)
+        t.start()
+        return t
+
     def _resolve(self, key: str) -> tuple[str, int, int, int]:
-        """Map 'level/cz.cy.cx' → (abs_path, byte_offset, length, filter_mask)
-        via one B-tree probe."""
+        """Map 'level/cz.cy.cx' → (abs_path, byte_offset, length, filter_mask)."""
         cached = self._offset_cache.get(key)
         if cached is not None:
             return cached
@@ -383,8 +459,16 @@ class LazyHdf5Mapper:
         if i < 0:
             raise KeyError(key)
         z_start, fpath, dset_name = level.sources[i]
-        local_coord = (gz - z_start, cy * chunk_y, cx * chunk_x)
 
+        idx = self._get_index(fpath, dset_name)
+        if idx is not None:
+            hit = idx.lookup((gz - z_start) // chunk_z, cy, cx)
+            if hit is None:
+                raise KeyError(key)  # unallocated / out of range → fill_value
+            return (fpath, *hit)
+
+        # Fallback (no chunk_iter): one linear-scan probe per chunk, cached.
+        local_coord = (gz - z_start, cy * chunk_y, cx * chunk_x)
         with self._h5_lock:
             ds = self._dsets.get((fpath, dset_name))
             if ds is None:
@@ -570,6 +654,7 @@ class LazyHdf5Mapper:
         }
 
     def close(self) -> None:
+        self._closed.set()  # stops a running index prefetch
         with self._h5_lock:
             for f in self._h5_files.values():
                 try:

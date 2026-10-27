@@ -25,10 +25,7 @@ _UNIT_TO_M: dict[str, float] = {
 }
 
 
-# Hard ceiling on an aggregated (logical) chunk, regardless of the requested
-# target. Each served aggregated chunk is assembled whole into RAM per request
-# (see LazyHdf5Mapper._assemble), so an unbounded target on a large level would
-# collapse the whole level into one multi-GB block and OOM the (shared) server.
+# Hard ceiling on an aggregated (logical) chunk, regardless of the requested target.
 MAX_SERVED_CHUNK_BYTES = 512 * 1024 * 1024  # 512 MB
 
 
@@ -197,6 +194,21 @@ def _downscale_factor_from_key(key: str) -> int:
     """Factor from a dataset key like 'exchange/data_02' → 2 (0 if none)."""
     m = re.search(r"_(\d+)$", key)
     return int(m.group(1)) if m else 0
+
+
+def _first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
+    """Like ``_physical_sources`` but follows only the first VDS mapping at each
+    layer: one leaf, opening one file per nesting level instead of all of them.
+    Enough to read the chunk shape / dtype / codec the subfiles share."""
+    with h5py.File(file_path, "r") as hf:
+        ds = hf[ds_key]
+        if ds.chunks is not None or not ds.is_virtual:
+            return (0, os.path.abspath(file_path), ds_key)
+        vs = ds.virtual_sources()[0]
+        child, child_dset = vs.file_name, vs.dset_name
+    base = os.path.dirname(os.path.abspath(file_path))
+    child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
+    return _first_physical_source(child_path, child_dset)
 
 
 def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:

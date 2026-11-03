@@ -1,5 +1,10 @@
 """Serve an HDF5 reconstruction directly as Zarr — no pre-built index required.
 
+The store is Zarr v3 with OME-Zarr 0.5 metadata: a root ``zarr.json`` group
+whose ``attributes.ome`` holds the multiscales, one ``<level>/zarr.json`` array
+per pyramid level, and chunks at ``<level>/c/<z>/<y>/<x>`` (the default v3 chunk
+key encoding).
+
 ``LazyHdf5Mapper`` is a dict-like map (zarr key -> bytes) that resolves chunk
 byte offsets from the HDF5 chunk index. The first request touching a physical
 subfile reads that subfile's *whole* chunk index in one pass (``chunk_index``:
@@ -46,6 +51,7 @@ from .h5meta import (
     _physical_sources,
     chunk_factor_for_target,
     find_data_path,
+    read_display_metadata,
     resolve_pixel_size,
 )
 
@@ -55,32 +61,36 @@ class _Level:
 
     ``chunk_shape`` is always the *physical* HDF5 chunk shape (used by
     ``_resolve`` for byte-offset lookups). ``factor`` is the per-axis chunk
-    aggregation applied when serving: (1,1,1) means chunks are served verbatim
-    (their stored, possibly-compressed bytes); factor > 1 means the served
-    ("logical") chunk is ``chunk_shape x factor`` physical chunks, assembled on
-    the fly and served raw (``.zarray`` advertises ``compressor: null``).
+    aggregation applied when serving: factor > 1 means the served ("logical")
+    chunk is ``chunk_shape x factor`` physical chunks, assembled on the fly.
+    ``verbatim`` says whether a served chunk is the stored bytes as they are;
+    otherwise it is assembled and served raw (``zarr.json`` lists only the
+    ``bytes`` codec) — when aggregating, or when the stored codec has no Zarr v3
+    equivalent.
     """
 
     __slots__ = (
-        "ds_key", "zarray_json", "chunk_shape", "z_starts", "sources",
-        "compressor", "factor", "shape", "dtype",
+        "ds_key", "array_json", "chunk_shape", "z_starts", "sources",
+        "compressor", "factor", "shape", "dtype", "verbatim",
     )
 
-    def __init__(self, ds_key: str, zarray_json: str, chunk_shape: tuple,
+    def __init__(self, ds_key: str, array_json: str, chunk_shape: tuple,
                  z_starts: list[int], sources: list[tuple[int, str, str]],
                  compressor: Optional[dict] = None,
                  factor: tuple[int, int, int] = (1, 1, 1),
                  shape: Optional[tuple[int, int, int]] = None,
-                 dtype: Optional[np.dtype] = None):
+                 dtype: Optional[np.dtype] = None,
+                 verbatim: bool = True):
         self.ds_key = ds_key
-        self.zarray_json = zarray_json
+        self.array_json = array_json  # the level's zarr.json
         self.chunk_shape = chunk_shape   # physical HDF5 chunk shape
         self.z_starts = z_starts    # sorted global z element offsets, for bisect
         self.sources = sources      # [(z_start, abs_path, dset_name), ...] same order
-        self.compressor = compressor  # stored-chunk codec (also the served codec when factor==1)
-        self.factor = factor        # per-axis chunk aggregation (1,1,1) = verbatim
+        self.compressor = compressor  # stored-chunk codec, numcodecs config (decoding)
+        self.factor = factor        # per-axis chunk aggregation (1,1,1) = none
         self.shape = shape          # global array shape (for ragged-edge clamping)
         self.dtype = dtype          # numpy dtype (for assembling aggregated blocks)
+        self.verbatim = verbatim    # served chunk == stored chunk bytes
 
 
 class _SkipLevel(Exception):
@@ -180,29 +190,141 @@ def _discover_candidates(
     return factors, pixel_um, warnings, base_key
 
 
-def _make_zattrs(kept: list[tuple[int, str]], pixel_um: float) -> dict:
-    """OME-NGFF multiscales for the levels that survived building (renumbered)."""
-    return {
-        "multiscales": [
+def _level_offset(factor: int, method: Optional[str]) -> float:
+    """Where a level's voxel 0 sits, in full-resolution voxels.
+
+    A block mean of factor f — and a centre-aligned resize, which is what
+    reconblazer's cv2 cascade does — centres output voxel 0 on input voxels
+    0…f−1, i.e. at (f−1)/2. Nearest-neighbour subsampling (block[::f]) keeps
+    input voxel 0 itself, so it does not move. Unknown methods get the centred
+    convention: it is what nearly every downscaler produces.
+    """
+    if method == "nearest":
+        return 0.0
+    return (factor - 1) / 2
+
+
+def _group_attributes(
+    kept: list[tuple[int, str]],
+    pixel_um: float,
+    file_meta: Optional[dict] = None,
+    dtypes: Optional[list[np.dtype]] = None,
+    name: Optional[str] = None,
+) -> tuple[dict, list[str]]:
+    """The root group's ``attributes`` for the levels that survived building
+    (renumbered), and any warnings about them.
+
+    OME-Zarr 0.5 puts everything OME under ``attributes.ome`` (with the
+    version there, not on each multiscale).
+    ``file_meta`` is ``h5meta.read_display_metadata``'s dict; ``dtypes`` the
+    stored dtype of each kept level. Each optional part appears only when the
+    file supplies what it needs, so a file without those attributes gets plain
+    multiscales plus the translations:
+
+    * ``translation`` per level (NGFF: one scale, then one translation),
+      so levels overlay the full-resolution grid instead of drifting by half a
+      coarse voxel; ``type`` and ``metadata.method`` from ``downscale_method``;
+      ``name`` (the file stem), which the strict NGFF schema requires.
+    * ``omero`` — the transitional NGFF display block — from
+      ``display_window``, in stored units. Without ``display_range`` the slider
+      spans an integer dtype's range: falling back to the window would pin the
+      slider to it. The window is file-wide, so it needs every served level in
+      one dtype. A pyramid that mixes them (float32 full resolution over uint16
+      downscales) gets none, and a warning; no writer produces one today.
+    """
+    file_meta = file_meta or {}
+    warnings: list[str] = []
+    method = file_meta.get("downscale_method")
+    multiscale = {
+        "name": name or "image",
+        "axes": [
+            {"name": "z", "type": "space", "unit": "micrometer"},
+            {"name": "y", "type": "space", "unit": "micrometer"},
+            {"name": "x", "type": "space", "unit": "micrometer"},
+        ],
+        "datasets": [
             {
-                "version": "0.4",
-                "axes": [
-                    {"name": "z", "type": "space", "unit": "micrometer"},
-                    {"name": "y", "type": "space", "unit": "micrometer"},
-                    {"name": "x", "type": "space", "unit": "micrometer"},
-                ],
-                "datasets": [
+                "path": str(idx),
+                "coordinateTransformations": [
+                    {"type": "scale", "scale": [pixel_um * factor] * 3},
                     {
-                        "path": str(idx),
-                        "coordinateTransformations": [
-                            {"type": "scale", "scale": [pixel_um * factor] * 3},
-                        ],
-                    }
-                    for idx, (factor, _) in enumerate(kept)
+                        "type": "translation",
+                        "translation": [pixel_um * _level_offset(factor, method)] * 3,
+                    },
                 ],
             }
-        ]
+            for idx, (factor, _) in enumerate(kept)
+        ],
     }
+    # The strict NGFF schema requires type and metadata. A file that does not
+    # record its method gets "unknown" rather than a guess.
+    multiscale["type"] = method or "unknown"
+    multiscale["metadata"] = {"method": method} if method else {}
+    ome: dict = {"version": "0.5", "multiscales": [multiscale]}
+
+    window = file_meta.get("display_window")
+    distinct = sorted({np.dtype(d).name for d in dtypes or ()})
+    dtype = np.dtype(distinct[0]) if len(distinct) == 1 else None
+    if len(distinct) > 1 and window:
+        warnings.append(
+            f"Levels have different dtypes ({', '.join(distinct)}) — one display window "
+            "cannot fit them all, so none is served."
+        )
+    integer = dtype is not None and np.issubdtype(dtype, np.integer)
+    dtype_range = [int(np.iinfo(dtype).min), int(np.iinfo(dtype).max)] if integer else None
+
+    if window and dtype is not None:
+        lo, hi = file_meta.get("display_range") or dtype_range or window
+        ome["omero"] = {
+            "channels": [
+                {
+                    "label": file_meta.get("display_label") or "intensity",
+                    "color": file_meta.get("display_color") or "FFFFFF",
+                    "active": True,
+                    "coefficient": 1,
+                    "family": "linear",
+                    "inverted": False,
+                    "window": {"start": window[0], "end": window[1], "min": lo, "max": hi},
+                }
+            ],
+            "rdefs": {"model": "greyscale"},
+        }
+    return {"ome": ome}, warnings
+
+
+# HDF5 blosc filter shuffle code -> Zarr v3 blosc codec "shuffle" name.
+_BLOSC_SHUFFLE = {0: "noshuffle", 1: "shuffle", 2: "bitshuffle"}
+
+
+def _v3_codecs(dtype: np.dtype, compressor: Optional[dict]) -> Optional[list[dict]]:
+    """The Zarr v3 codec pipeline that decodes stored chunks verbatim, or None
+    if the stored codec has none.
+
+    ``bytes`` (array -> bytes, with the stored endianness) always comes first; a
+    blosc frame is self-describing, so blosc-compressed chunks pass through
+    untouched. HDF5 DEFLATE is a zlib stream, and Zarr v3 only standardises
+    gzip — the same compressed data in a different wrapper — so a DEFLATE level
+    is decoded on the server and served raw instead (``None``).
+    """
+    dtype = np.dtype(dtype)
+    codecs: list[dict] = [{"name": "bytes"}]
+    if dtype.itemsize > 1:
+        codecs[0]["configuration"] = {"endian": "big" if dtype.str[0] == ">" else "little"}
+    if compressor is None:
+        return codecs
+    if compressor["id"] != "blosc":
+        return None
+    codecs.append({
+        "name": "blosc",
+        "configuration": {
+            "cname": compressor["cname"],
+            "clevel": compressor["clevel"],
+            "shuffle": _BLOSC_SHUFFLE[compressor["shuffle"]],
+            "typesize": dtype.itemsize,
+            "blocksize": compressor["blocksize"],
+        },
+    })
+    return codecs
 
 
 def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Level:
@@ -211,8 +333,10 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
     ``target_chunk_bytes`` > 0 enables chunk aggregation: the served grid is the
     physical grid coarsened so each logical chunk is ~target_chunk_bytes. When
     it kicks in (factor > 1) the served chunks are assembled on the fly and
-    served raw, so ``.zarray`` advertises ``compressor: null``; when it doesn't
-    (factor == 1) chunks are served verbatim with their stored codec.
+    served raw, so ``zarr.json`` lists only the ``bytes`` codec; when it doesn't
+    (factor == 1) chunks are served verbatim with their stored codec — unless
+    that codec has no v3 equivalent (DEFLATE), when they are decoded and served
+    raw the same way.
     """
     with h5py.File(h5_path, "r") as f:
         ds = f[ds_key]
@@ -258,30 +382,27 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
     # the factor, so it stays within the byte ceiling chunk_factor_for_target set).
     caps = [max(1, -(-g // c)) for g, c in zip(global_shape, chunk_shape)]  # ceil(g/c)
     factor = (min(factor[0], caps[0]), min(factor[1], caps[1]), min(factor[2], caps[2]))
-    if factor == (1, 1, 1):
-        served_chunks = list(chunk_shape)
-        served_compressor = compressor           # verbatim → stored codec
-    else:
-        # aggregated chunk = integer multiple of physical chunk;
-        # the ragged last chunk on each axis is served at full chunk shape,
-        # padded with fill_value beyond the array (zarr edge-chunk semantics).
-        # Assembled blocks are served raw, so advertise no compressor.
-        served_chunks = [c * f for c, f in zip(chunk_shape, factor)]
-        served_compressor = None
-
-    zarray = {
-        "zarr_format": 2,
+    # An aggregated chunk is an integer multiple of the physical chunk; the
+    # ragged last chunk on each axis is served at full chunk shape, padded with
+    # fill_value beyond the array (zarr edge-chunk semantics).
+    served_chunks = [c * f for c, f in zip(chunk_shape, factor)]
+    stored_codecs = _v3_codecs(dtype, compressor)
+    verbatim = factor == (1, 1, 1) and stored_codecs is not None
+    array = {
+        "zarr_format": 3,
+        "node_type": "array",
         "shape": global_shape,
-        "chunks": served_chunks,
-        "dtype": np.dtype(dtype).str,
-        "compressor": served_compressor,
+        "data_type": np.dtype(dtype).name,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": served_chunks}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
         "fill_value": 0,
-        "order": "C",
-        "filters": None,
+        # Assembled blocks are raw, in the stored dtype (so the stored byte order).
+        "codecs": stored_codecs if verbatim else _v3_codecs(dtype, None),
+        "dimension_names": ["z", "y", "x"],
     }
     return _Level(
         ds_key=ds_key,
-        zarray_json=json.dumps(zarray),
+        array_json=json.dumps(array),
         chunk_shape=chunk_shape,
         z_starts=[s[0] for s in sources],
         sources=sources,
@@ -289,11 +410,12 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
         factor=factor,
         shape=tuple(global_shape),
         dtype=np.dtype(dtype),
+        verbatim=verbatim,
     )
 
 
 class LazyHdf5Mapper:
-    """Dict-like zarr-key → bytes mapper backed directly by an HDF5 file."""
+    """Dict-like zarr-key -> bytes mapper backed directly by an HDF5 file."""
 
     def __init__(self, h5_path: str, data_path: Optional[str] = None,
                  config: Optional[dict] = None, pixel_size: Optional[float] = None,
@@ -340,14 +462,22 @@ class LazyHdf5Mapper:
                 f"No servable pyramid level in {self._h5_path}: "
                 + "; ".join(self.warnings)
             )
-        zattrs = _make_zattrs(kept, pixel_um)
+        file_meta, rejected = read_display_metadata(self._h5_path)
+        attributes, meta_warnings = _group_attributes(
+            kept,
+            pixel_um,
+            file_meta,
+            [level.dtype for level in self._levels],
+            name=os.path.splitext(os.path.basename(self._h5_path))[0],
+        )
+        for w in rejected + meta_warnings:
+            print(f"[lazy] WARNING: {w}", flush=True)
+        self.warnings.extend(rejected + meta_warnings)
 
-        self._meta: dict[str, bytes] = {
-            ".zgroup": json.dumps({"zarr_format": 2}).encode(),
-            ".zattrs": json.dumps(zattrs).encode(),
-        }
+        group = {"zarr_format": 3, "node_type": "group", "attributes": attributes}
+        self._meta: dict[str, bytes] = {"zarr.json": json.dumps(group).encode()}
         for idx, level in enumerate(self._levels):
-            self._meta[f"{idx}/.zarray"] = level.zarray_json.encode()
+            self._meta[f"{idx}/zarr.json"] = level.array_json.encode()
 
         # Per-subfile handles, opened lazily on first chunk request:
         #   dataset ids for index probes (guarded by _h5_lock — HDF5 is not
@@ -371,11 +501,11 @@ class LazyHdf5Mapper:
         self._closed = threading.Event()
 
         for idx, level in enumerate(self._levels):
-            za = json.loads(level.zarray_json)
+            arr = json.loads(level.array_json)
             print(
-                f"[lazy]   level {idx} ({level.ds_key}): shape={za['shape']} "
-                f"chunks={za['chunks']} dtype={za['dtype']} "
-                f"subfiles={len(level.sources)}",
+                f"[lazy]   level {idx} ({level.ds_key}): shape={arr['shape']} "
+                f"chunks={arr['chunk_grid']['configuration']['chunk_shape']} "
+                f"dtype={arr['data_type']} subfiles={len(level.sources)}",
                 flush=True,
             )
 
@@ -440,19 +570,15 @@ class LazyHdf5Mapper:
         t.start()
         return t
 
-    def _resolve(self, key: str) -> tuple[str, int, int, int]:
-        """Map 'level/cz.cy.cx' → (abs_path, byte_offset, length, filter_mask)."""
+    def _resolve(self, level_idx: int, cz: int, cy: int, cx: int) -> tuple[str, int, int, int]:
+        """Physical chunk (cz, cy, cx) of a level -> (abs_path, byte_offset, length,
+        filter_mask); KeyError if it is not stored."""
+        key = (level_idx, cz, cy, cx)
         cached = self._offset_cache.get(key)
         if cached is not None:
             return cached
 
-        level_str, _, chunk_str = key.partition("/")
-        try:
-            level = self._levels[int(level_str)]
-            cz, cy, cx = (int(c) for c in chunk_str.split("."))
-        except (ValueError, IndexError):
-            raise KeyError(key)
-
+        level = self._levels[level_idx]
         chunk_z, chunk_y, chunk_x = level.chunk_shape
         gz = cz * chunk_z  # global z element offset of the chunk
         i = bisect.bisect_right(level.z_starts, gz) - 1
@@ -464,7 +590,7 @@ class LazyHdf5Mapper:
         if idx is not None:
             hit = idx.lookup((gz - z_start) // chunk_z, cy, cx)
             if hit is None:
-                raise KeyError(key)  # unallocated / out of range → fill_value
+                raise KeyError(key)  # unallocated / out of range -> fill_value
             return (fpath, *hit)
 
         # Fallback (no chunk_iter): one linear-scan probe per chunk, cached.
@@ -483,7 +609,7 @@ class LazyHdf5Mapper:
             info = ds.id.get_chunk_info_by_coord(local_coord)
 
         if info is None or info.byte_offset is None:
-            raise KeyError(key)  # unallocated chunk → zarr client uses fill_value
+            raise KeyError(key)  # unallocated chunk -> zarr client uses fill_value
         resolved = (fpath, int(info.byte_offset), int(info.size), int(info.filter_mask))
         self._offset_cache[key] = resolved
         return resolved
@@ -497,26 +623,32 @@ class LazyHdf5Mapper:
             return fd
 
     def __getitem__(self, key: str) -> bytes:
+        """``zarr.json`` / ``<level>/zarr.json`` metadata, or the chunk at
+        ``<level>/c/<z>/<y>/<x>``. KeyError for anything else, or a chunk that
+        is not stored (the client then uses fill_value)."""
         meta = self._meta.get(key)
         if meta is not None:
             return meta
-        level_str, _, chunk_str = key.partition("/")
+        parts = key.split("/")
         try:
-            level_idx = int(level_str)
+            if len(parts) != 5 or parts[1] != "c":
+                raise ValueError
+            level_idx, cz, cy, cx = (int(p) for p in (parts[0], *parts[2:]))
+            if min(level_idx, cz, cy, cx) < 0:
+                raise ValueError
             level = self._levels[level_idx]
-            cz, cy, cx = (int(c) for c in chunk_str.split("."))
         except (ValueError, IndexError):
             raise KeyError(key)
 
-        if level.factor == (1, 1, 1):
-            # Verbatim: serve the stored chunk bytes (possibly still compressed);
-            # the client decodes using the codec advertised in .zarray.
-            path, offset, length, filter_mask = self._resolve(key)
+        if level.verbatim:
+            # Serve the stored chunk bytes (possibly still compressed); the
+            # client decodes using the codecs in the level's zarr.json.
+            path, offset, length, filter_mask = self._resolve(level_idx, cz, cy, cx)
             data = os.pread(self._get_fd(path), length, offset)
             if filter_mask:
                 data = self._normalize(level, data)
             return data
-        # Aggregated: assemble many physical chunks into one served block.
+        # Aggregated, or a stored codec v3 cannot name: decode and assemble.
         return self._assemble(level, level_idx, cz, cy, cx)
 
     def _codec(self, level: _Level):
@@ -529,7 +661,7 @@ class LazyHdf5Mapper:
         return codec
 
     def _normalize(self, level: _Level, data: bytes) -> bytes:
-        """Re-encode a filter-skipped chunk so the wire matches the .zarray codec.
+        """Re-encode a filter-skipped chunk so the wire matches the zarr.json codecs.
 
         HDF5 compression filters can be optional: a chunk that didn't compress is
         stored raw with a nonzero per-chunk filter_mask. Zarr has no per-chunk
@@ -546,9 +678,9 @@ class LazyHdf5Mapper:
                              cz: int, cy: int, cx: int) -> "Optional[np.ndarray]":
         """Decoded array for one *physical* chunk, or None if unallocated (sparse)."""
         try:
-            path, offset, length, filter_mask = self._resolve(f"{level_idx}/{cz}.{cy}.{cx}")
+            path, offset, length, filter_mask = self._resolve(level_idx, cz, cy, cx)
         except KeyError:
-            return None  # unallocated → caller leaves the fill_value (0)
+            return None  # unallocated -> caller leaves the fill_value (0)
         raw = os.pread(self._get_fd(path), length, offset)
         if level.compressor is None or filter_mask:
             buf = raw  # uncompressed dataset, or a filter-skipped raw chunk
@@ -558,14 +690,15 @@ class LazyHdf5Mapper:
 
     def _assemble(self, level: _Level, level_idx: int, Lz: int, Ly: int, Lx: int) -> bytes:
         """Build one aggregated (logical) chunk by reading + placing the
-        physical chunks that tile it; serve raw (.zarray advertises compressor:null).
+        physical chunks that tile it; serve raw (zarr.json lists only ``bytes``).
+        Also serves single chunks (factor 1) whose stored codec v3 cannot name.
 
         The aggregated chunk is exactly ``factor`` physical chunks per axis, so
         it tiles cleanly. It is emitted at **full** chunk shape (physical ×
         factor) — including any part beyond the array edge, left as fill_value —
         because zarr clients decode a present chunk to the full chunk shape and
         trim it themselves. Physical chunks beyond the array simply don't exist
-        (``_resolve`` → KeyError → ``None`` → stay fill). Each physical chunk is
+        (``_resolve`` -> KeyError -> ``None`` -> stay fill). Each physical chunk is
         resolved independently, which also makes VDS-subfile boundaries a
         non-issue (a block may span two subfiles).
         """
@@ -573,7 +706,7 @@ class LazyHdf5Mapper:
         fz, fy, fx = level.factor
         gz, gy, gx = level.shape
         if min(Lz, Ly, Lx) < 0 or Lz * pz * fz >= gz or Ly * py * fy >= gy or Lx * px * fx >= gx:
-            raise KeyError(f"{level_idx}/{Lz}.{Ly}.{Lx}")
+            raise KeyError(f"{level_idx}/c/{Lz}/{Ly}/{Lx}")
         block = np.zeros((pz * fz, py * fy, px * fx), dtype=level.dtype)
         base_z, base_y, base_x = Lz * fz, Ly * fy, Lx * fx  # first physical chunk index
 
@@ -584,7 +717,7 @@ class LazyHdf5Mapper:
                         level, level_idx, base_z + i, base_y + j, base_x + k
                     )
                     if arr is None:
-                        continue  # unallocated / beyond array → leave fill (0)
+                        continue  # unallocated / beyond array -> leave fill (0)
                     block[i * pz:(i + 1) * pz, j * py:(j + 1) * py, k * px:(k + 1) * px] = arr
         return block.tobytes()
 
@@ -604,8 +737,8 @@ class LazyHdf5Mapper:
         ``physical_chunks`` is the stored HDF5 chunk shape; ``served_chunks`` is
         what the client sees (physical x aggregation factor). ``compression`` is
         the *stored* codec — note that when aggregation is on (factor != 1,1,1)
-        the served chunks are re-assembled raw, so the served .zarray advertises
-        no compressor even though the stored chunks use this one.
+        the served chunks are re-assembled raw, so the served zarr.json lists no
+        compressor even though the stored chunks use this one.
         """
         out = []
         for idx, lvl in enumerate(self._levels):

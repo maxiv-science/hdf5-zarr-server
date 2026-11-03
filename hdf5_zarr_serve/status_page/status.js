@@ -9,19 +9,18 @@ function viewerLinks(scanUrl) {
   // hdf5-zarr-viewer-jupyterlab's right-click commands build.
   const zarrFull = new URL("." + scanUrl, window.location.href).href;
   const state = JSON.stringify({
-    layers: [{ type: "image", source: "zarr2://" + zarrFull, name: scanUrl }],
+    layers: [{ type: "image", source: "zarr3://" + zarrFull, name: scanUrl }],
     layout: "4panel"
   });
   const ve = "../volume-explorer/?src=" + encodeURIComponent(zarrFull) + "&scale=last";
   return {
     data: zarrFull,
     ve: ve,
-    ng: "../neuroglancer/#!" + encodeURIComponent(state),
-    itk: "../itk-vtk-viewer/?image=" + encodeURIComponent(zarrFull)
+    ng: "../neuroglancer/#!" + encodeURIComponent(state)
   };
 }
 
-// numpy dtype string ("<u2", "<f4", …) → itemsize in bytes.
+// numpy dtype string ("<u2", "<f4", …) -> itemsize in bytes.
 function dtypeBytes(dt) {
   const m = /(\d+)$/.exec(dt || "");
   return m ? parseInt(m[1], 10) : 0;
@@ -191,7 +190,6 @@ async function refreshFiles() {
     dataLink.textContent = links.data;
     node.querySelector(".ve").href = links.ve;
     node.querySelector(".ng").href = links.ng;
-    node.querySelector(".itk").href = links.itk;
 
     node.querySelector(".stop").dataset.handle = f.handle;
 

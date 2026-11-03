@@ -33,7 +33,7 @@ dependencies = [
 
 [project.optional-dependencies]
 neuroglancer = ["neuroglancer"]
-dev          = ["pytest", "httpx", "ruff"]
+dev          = ["pytest", "httpx", "ruff", "zarr>=3"]
 # To host inside JupyterHub via jupyter-server-proxy (zarr server + volume-explorer).
 jupyterhub   = ["jupyter-server-proxy>=4"]
 # volume-explorer is a JavaScript/npm tool; see viewers/volume-explorer/ in ome-zarr-viewer
@@ -48,7 +48,6 @@ zarr-session      = "hdf5_zarr_serve.session:main"
 zarr            = "hdf5_zarr_serve.jupyter_proxy:setup_zarr"
 volume-explorer = "hdf5_zarr_serve.jupyter_proxy:setup_volume_explorer"
 neuroglancer    = "hdf5_zarr_serve.jupyter_proxy:setup_neuroglancer"
-itk-vtk-viewer  = "hdf5_zarr_serve.jupyter_proxy:setup_itk_vtk_viewer"
 
 [project.urls]
 Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"

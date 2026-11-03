@@ -1,6 +1,6 @@
 """Shared HDF5 introspection helpers for lazy OME-Zarr serving.
 
-Dataset discovery, pixel-size resolution, HDF5-filter → numcodecs mapping, and
+Dataset discovery, pixel-size resolution, HDF5-filter -> numcodecs mapping, and
 virtual-dataset (VDS) resolution to physical chunked subfiles.
 """
 
@@ -170,6 +170,82 @@ def resolve_pixel_size(
     return pixel_size
 
 
+def _attr_text(attrs, name: str) -> Optional[str]:
+    """A string attribute (h5py hands back str or bytes), or None."""
+    if name not in attrs:
+        return None
+    v = attrs[name]
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", "replace")
+    if not isinstance(v, str):
+        return None
+    return v.strip() or None
+
+
+def _attr_pair(attrs, name: str) -> Optional[list[float]]:
+    """A [low, high] attribute with low < high, both finite, or None."""
+    if name not in attrs:
+        return None
+    try:
+        lo, hi = (float(v) for v in attrs[name])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        return None
+    return [lo, hi]
+
+
+def _attr_color(attrs, name: str) -> Optional[str]:
+    """A bare RRGGBB attribute, upper-cased, or None. omero takes exactly that —
+    no leading '#', no colour names."""
+    v = _attr_text(attrs, name)
+    if v is None or not re.fullmatch(r"[0-9A-Fa-f]{6}", v):
+        return None
+    return v.upper()
+
+
+def _rejected(attrs, parsed: dict) -> list[str]:
+    """One line per root attribute that is present but was dropped as malformed."""
+    out = []
+    for k, v in parsed.items():
+        if v is None and k in attrs:
+            raw = attrs[k]
+            raw = raw.tolist() if hasattr(raw, "tolist") else raw
+            out.append(f"Ignored malformed attribute /@{k} = {raw!r}.")
+    return out
+
+
+def read_display_metadata(h5_path: str) -> tuple[dict, list[str]]:
+    """Root-group attributes that enrich the served OME-NGFF metadata, and
+    one line per attribute dropped as malformed.
+
+    All optional - the layout multiscale-snake writes. A file without them
+    (every file predating them, reconblazer's VDS masters) yields all-None and
+    serves exactly as before:
+
+      downscale_method   how the levels were reduced ('box', 'nearest', …)
+      display_label      channel name
+      display_color      RRGGBB
+      display_window     [start, end] initial contrast, in STORED units
+      display_range      [min, max] the window may span, in stored units
+
+    A malformed value is dropped rather than failing the open — these only
+    decorate a volume that is servable without them — and reported, which the
+    mapper turns into warnings, so a writer learns why its colour or window did
+    not appear.
+    """
+    with h5py.File(h5_path, "r") as f:
+        a = f.attrs
+        meta = {
+            "downscale_method": _attr_text(a, "downscale_method"),
+            "display_label": _attr_text(a, "display_label"),
+            "display_color": _attr_color(a, "display_color"),
+            "display_window": _attr_pair(a, "display_window"),
+            "display_range": _attr_pair(a, "display_range"),
+        }
+        return meta, _rejected(a, meta)
+
+
 _BLOSC_CNAMES = ["blosclz", "lz4", "lz4hc", "snappy", "zlib", "zstd"]
 
 
@@ -191,7 +267,7 @@ def _hdf5_compressor(ds) -> Optional[dict]:
 
 
 def _downscale_factor_from_key(key: str) -> int:
-    """Factor from a dataset key like 'exchange/data_02' → 2 (0 if none)."""
+    """Factor from a dataset key like 'exchange/data_02' -> 2 (0 if none)."""
     m = re.search(r"_(\d+)$", key)
     return int(m.group(1)) if m else 0
 

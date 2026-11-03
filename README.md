@@ -4,7 +4,7 @@ Serve HDF5 CT reconstruction pyramids as [OME-Zarr](https://ngff.openmicroscopy.
 
 CT pipelines produce large HDF5 reconstruction datasets, though many 3-D viewers expect local [OME-Zarr](https://ngff.openmicroscopy.org/) stores or over HTTP.
 
-`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v2 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets come from the HDF5 chunk index, which is read once per subfile in a background worker and cached on disk (`~/.cache/hdf5-zarr-serve/chunk-index`, or `$HDF5_ZARR_INDEX_CACHE`).
+`hdf5-zarr-serve` serves HDF5 data as a virtual Zarr v3 / OME-Zarr 0.5 HTTP store on the fly via a lightweight [FastAPI](https://fastapi.tiangolo.com/) server. Viewers stream only the chunks they need. `POST /open` an `.h5` file and serve it immediately, no preprocessing: chunk byte offsets come from the HDF5 chunk index, which is read once per subfile in a background worker and cached on disk (`~/.cache/hdf5-zarr-serve/chunk-index`, or `$HDF5_ZARR_INDEX_CACHE`).
 
 For this to work effectively the HDF5 data must be chunked/tiled efficiently for 3D rendering (we currently use blocks of [128, 128, 128] at uint16 ~ 4 MB) and have pyramidal form (i.e. downscale levels).
 
@@ -68,11 +68,14 @@ Using your own deployment or the [online demo](https://neuroglancer-demo.appspot
 paste the zarr URL into the app:
 
 ```
-zarr2://http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
+zarr3://http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
 ```
 
+The store is Zarr v3 only, so viewers need Zarr v3 / OME-Zarr 0.5 support
+(volume-explorer, Neuroglancer).
+
 **Inside JupyterLab / MAX IV JupyterHub** — right-click a recon master file
-(`*_recon.h5`) and pick a viewer (Volume Explorer, Neuroglancer, ITK/VTK Viewer) — see the
+(`*_recon.h5`) and pick a viewer (Volume Explorer, Neuroglancer) — see the
 [Jupyterlab extension](https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-viewer-jupyterlab).
 The viewers themselves are served via jupyter-server-proxy entries registered by this package 
 (install `volume-explorer-serve` for the volume-explorer app; see `hdf5_zarr_serve/jupyter_proxy.py`).
@@ -96,7 +99,9 @@ Options:
 POST /open    {"path": "/abs/scan_recon.h5"}           -> {"handle", "scan_url"}
 POST /update  {"path"|"handle", target_chunk_mb?,      -> {"handle", "scan_url", "warnings"}
                pixel_size_um?, data_path?}
-GET   /<token>/<handle>/data.ome.zarr/…               -> zarr v2 chunks/metadata
+GET   /<token>/<handle>/data.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
+GET   /<token>/<handle>/data.ome.zarr/<L>/zarr.json   -> level L array metadata
+GET   /<token>/<handle>/data.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
 GET   /status                                         -> management page (served files, viewers, settings)
 ```
 
@@ -114,6 +119,32 @@ The `/status` page exposes these per file next to "stop serving":
 - **`pixel_size_um`** — override the voxel size when auto-detection is wrong or
   missing (a file with no detectable pixel size still opens, with a 1 µm placeholder).
 - **`data_path`** — override which HDF5 dataset is served as the volume.
+
+## Served metadata
+
+The store is Zarr v3. The root `zarr.json` is a group whose `attributes.ome`
+holds the OME-Zarr 0.5 metadata; each level `<L>/zarr.json` is an array with
+`dimension_names` `z, y, x` and chunks at `<L>/c/<z>/<y>/<x>`. Stored chunks are
+served as they are when their codec has a Zarr v3 equivalent (none, or blosc);
+aggregated chunks and HDF5 DEFLATE chunks are decoded and served raw (Zarr v3
+has no zlib codec, only gzip).
+
+`ome.multiscales` has one `scale` and one `translation` per level. The translation puts each coarse level's voxel 0 at the centre of the full-resolution block it summarises (`(f−1)/2` voxels). The exception is levels a file marks as nearest-neighbour (`downscale_method ="nearest"`), which keep offset 0. `name` (the file stem), `type` and `metadata` are always present, as the strict NGFF schema requires. Optional root attributes add more; files without them serve as before:
+
+- `downscale_method` -> `ome.multiscales[0].type` and `metadata.method` (`type` is
+  `"unknown"` without it)
+- `display_window` (+ `display_range`, `display_label`, `display_color`) -> the
+  transitional `ome.omero` block, so viewers that read it open with a usable contrast. The
+  window is in stored units. Without `display_range`, the slider spans an
+  integer dtype's full range. `display_color` must be bare `RRGGBB` (no `#`).
+
+The window is file-wide, so it needs every served level in one dtype. A
+pyramid that mixes them (e.g. float32 full resolution over uint16 downscales)
+gets none, and `/open` returns a warning saying why. A malformed
+attribute is likewise dropped with a warning naming it; it never stops the file
+serving.
+
+The multiscale-snake workflow writes all of them.
 
 ## Configuration (`defaults.yaml`)
 

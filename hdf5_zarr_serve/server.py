@@ -6,7 +6,7 @@ path via ``POST /open``, which returns an opaque handle used in the zarr URL:
     POST /open  {"path": "/abs/path/scan_recon.h5"}
       -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
 
-    GET  /<token>/<handle>/data.ome.zarr/…   -> zarr v2 chunks/metadata
+    GET  /<token>/<handle>/data.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
 
 Chunk byte offsets come from each subfile's HDF5 chunk index, read whole in
 one pass on first use and cached on disk (see hdf5_zarr_serve.chunk_index) —
@@ -273,7 +273,7 @@ def create_app(
         Each entry carries its mutable ``settings`` (target_chunk_mb,
         pixel_size_um, data_path) and per-level ``levels`` (physical vs served
         chunk shape), so the status page can show current values and the
-        "physical → served" aggregation hint.
+        "physical -> served" aggregation hint.
         """
         tok = f"{token}/" if token else ""
         with _registry_lock:
@@ -429,8 +429,8 @@ def create_app(
     def status_page() -> Response:
         """Management page: served files, each with links straight into the
         installed viewers (same URL formats as the JupyterLab labextension —
-        volume-explorer ?src=, neuroglancer #!<state>, ITK/VTK Viewer
-        ?image=), a stop-serving button, and a recent-activity panel (this
+        volume-explorer ?src=, neuroglancer #!<state>), a stop-serving button,
+        and a recent-activity panel (this
         process has no log file of its own — see _log). Markup/styles/script
         live in status_page/ next to this module; only the asset hrefs are
         rewritten here (see above) so the same HTML works whether this page
@@ -473,7 +473,7 @@ def create_app(
             zarr_key = remainder
 
         if zarr_key in ("", "/"):
-            zarr_key = ".zgroup"
+            zarr_key = "zarr.json"
 
         # ── Look up mapper ────────────────────────────────────────────────────
         m = get_mapper(handle)
@@ -488,8 +488,6 @@ def create_app(
         try:
             data = m[zarr_key]
         except KeyError:
-            if zarr_key.endswith(".zattrs"):
-                return Response(content=b"{}", media_type="application/json")
             read_chunk._miss_count = getattr(read_chunk, "_miss_count", 0) + 1
             if read_chunk._miss_count <= 20:
                 print(f"[server] 404 {zarr_key!r}", flush=True)
@@ -502,7 +500,8 @@ def create_app(
         if isinstance(data, str):
             data = data.encode("utf-8")
 
-        content_type = "application/json" if zarr_key.startswith(".z") else "application/octet-stream"
+        is_meta = zarr_key.rsplit("/", 1)[-1] == "zarr.json"
+        content_type = "application/json" if is_meta else "application/octet-stream"
         return Response(content=data, media_type=content_type)
 
     return app
@@ -512,7 +511,7 @@ def create_app(
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Serve chunked HDF5 files as a Zarr v2 HTTP endpoint. "
+        description="Serve chunked HDF5 files as a Zarr v3 HTTP endpoint. "
                     "Sources are opened at runtime by path via POST /open.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,

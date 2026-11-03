@@ -6,7 +6,6 @@ entry points (see pyproject.toml). Inside a JupyterHub session they appear at:
   /user/<name>/zarr/             -> hdf5-zarr-serve, OME-Zarr over HTTP
   /user/<name>/volume-explorer/  -> the QIM volume-explorer static web app
   /user/<name>/neuroglancer/     -> the neuroglancer static client
-  /user/<name>/itk-vtk-viewer/   -> the ITK/VTK Viewer web app
 
 "Opening" a dataset is just building a viewer URL that points at the zarr
 server (a labextension or the launcher does this).
@@ -143,34 +142,6 @@ def setup_neuroglancer():
         "launcher_entry": {"enabled": True, "title": "Neuroglancer"},
     }
     icon = _pkg_icon("neuroglancer.svg")
-    if icon:
-        entry["launcher_entry"]["icon_path"] = icon
-    return entry
-
-
-def setup_itk_vtk_viewer():
-    """Run the ITK/VTK Viewer web app via its npm CLI.
-
-    The CLI's express server serves the app at the port root (main bundle is a
-    relative src, so it works behind the proxy prefix) plus the process cwd at
-    ``/data/``. The labextension's right-click command opens
-    ``/itk-vtk-viewer/?image=<zarr-url>`` — the app loads remote OME-Zarr via
-    its ``image`` query parameter.
-
-    itk-vtk-viewer switches to ImJoy-plugin mode inside any iframe (window.self !== window.top) 
-    and ignores URL params, hence open in new_browser_tab.
-    """
-    entry = {
-        "command": [
-            "itk-vtk-viewer",
-            "--port", "{port}",
-            "--server-only",
-        ],
-        "timeout": 30,
-        "new_browser_tab": True,
-        "launcher_entry": {"enabled": True, "title": "ITK/VTK Viewer"},
-    }
-    icon = _pkg_icon("itk-vtk-viewer.svg")
     if icon:
         entry["launcher_entry"]["icon_path"] = icon
     return entry

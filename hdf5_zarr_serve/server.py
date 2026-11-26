@@ -1,12 +1,16 @@
 """Serve HDF5 CT reconstructions as Zarr-compatible HTTP endpoints.
 
-The server holds no fixed source. Sources are registered at runtime by absolute
-path via ``POST /open``, which returns an opaque handle used in the zarr URL:
+The server holds no fixed source. A file's store URL is its absolute path plus
+``.ome.zarr``; the file is opened on the first request for it, so the URL works
+whenever the file is readable, also after a restart or after the file was closed:
+
+    GET  /[<token>/]abs/path/scan_recon.h5.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
+
+``POST /open`` opens a file ahead of time (and reports problems with it), returning
+its store URL and a handle, which the status page uses to address it:
 
     POST /open  {"path": "/abs/path/scan_recon.h5"}
-      -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/scan_recon.ome.zarr"}
-
-    GET  /<token>/<handle>/<name>.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
+      -> {"handle": "89f0adbeb…", "scan_url": "/<token>/abs/path/scan_recon.h5.ome.zarr"}
 
 
 Chunk byte offsets come from each subfile's HDF5 chunk index, read whole in
@@ -49,6 +53,7 @@ from .config import load_config
 from .lazy import LazyHdf5Mapper
 
 _HDF5_EXTENSIONS = (".h5", ".hdf5", ".nxs")
+_STORE_SUFFIX = ".ome.zarr"  # appended to a file's path to give its store URL
 _STATUS_PAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_page")
 
 
@@ -106,10 +111,20 @@ def create_app(
         return hashlib.sha256(abspath.encode()).hexdigest()[:16]
 
     def _scan_url(handle: str) -> str:
-        """Root URL of a registered file's store: /[<token>/]<handle>/<file stem>.ome.zarr."""
-        name = os.path.splitext(os.path.basename(_registry_settings[handle]["path"]))[0]
+        """Root URL of a registered file's store: /[<token>/]<absolute file path>.ome.zarr."""
         tok = f"{token}/" if token else ""
-        return f"/{tok}{handle}/{quote(name)}.ome.zarr"
+        return f"/{tok}{quote(_registry_settings[handle]['path'].lstrip('/'))}{_STORE_SUFFIX}"
+
+    def _split_store_path(path: str) -> tuple[str, str] | None:
+        """'abs/path/scan.h5.ome.zarr/<key>' -> ('/abs/path/scan.h5', '<key>'); None if no
+        path segment names an HDF5 file's store."""
+        suffixes = tuple(ext + _STORE_SUFFIX for ext in _HDF5_EXTENSIONS)
+        parts = path.split("/")
+        for i, part in enumerate(parts):
+            if part.lower().endswith(suffixes):
+                source = "/" + "/".join(parts[:i] + [part[: -len(_STORE_SUFFIX)]])
+                return source, "/".join(parts[i + 1:])
+        return None
 
     def _validate_path(source_path: str) -> str:
         abspath = os.path.abspath(os.path.expanduser(source_path))
@@ -232,7 +247,7 @@ def create_app(
 
     @app.post("/open")
     async def open_source(request: Request) -> dict:
-        """Register a data source by absolute path; return an opaque handle + zarr URL.
+        """Register a data source by absolute path; return its handle + zarr URL.
 
         Body: {"path": "/abs/path/scan_recon.h5"} — chunk offsets are resolved
         lazily from the HDF5 chunk index. The server reads any file the
@@ -363,7 +378,8 @@ def create_app(
 
     @app.post("/close")
     async def close_source(request: Request) -> dict:
-        """Stop serving a source. Body: {"handle": "…"} or {"path": "/abs/…"}."""
+        """Close a source and free its file handles; a later request for its URL opens it
+        again. Body: {"handle": "…"} or {"path": "/abs/…"}."""
         try:
             payload = await request.json()
         except Exception:
@@ -465,29 +481,35 @@ def create_app(
                 return Response(status_code=401)
             full_path = full_path[len(prefix):]
 
-        # ── Handle (first segment) + zarr key ─────────────────────────────────
-        parts = full_path.split("/", 1)
-        handle = parts[0]
-        remainder = parts[1] if len(parts) > 1 else ""
-
-        if ".zarr/" in remainder:
-            zarr_key = remainder.split(".zarr/", 1)[1]
-        elif remainder.endswith(".zarr"):
-            zarr_key = ""
-        else:
-            zarr_key = remainder
-
-        if zarr_key in ("", "/"):
-            zarr_key = "zarr.json"
-
-        # ── Look up mapper ────────────────────────────────────────────────────
-        m = get_mapper(handle)
-        if m is None:
+        # ── Source file + zarr key: <absolute file path>.ome.zarr/<key> ───────
+        found = _split_store_path(full_path)
+        if found is None:
             return Response(
                 status_code=404,
-                content=f"Unknown handle: {handle!r}. Register the source via POST /open first.",
+                content=f"Not a store URL: expected /<absolute path of an HDF5 file>{_STORE_SUFFIX}/…",
                 media_type="text/plain",
             )
+        source, zarr_key = found
+        zarr_key = zarr_key or "zarr.json"
+
+        # ── Look up the mapper, opening the file if it isn't open ─────────────
+        handle = _handle_for(os.path.abspath(source))
+        m = get_mapper(handle)
+        if m is None:
+            try:
+                handle = register_source(source)
+            except FileNotFoundError:
+                return Response(status_code=404, content=f"File not found: {source}", media_type="text/plain")
+            except Exception as exc:  # not HDF5, unresolvable metadata, malformed file, ...
+                _log(f"REJECTED open {source}: {type(exc).__name__}: {exc}", level="error")
+                return Response(
+                    status_code=400,
+                    content=f"Could not open {os.path.basename(source)}: {exc}",
+                    media_type="text/plain",
+                )
+            m = get_mapper(handle)
+            if m is None:  # closed again by other files opening meanwhile
+                return Response(status_code=503, content="Too many files open, retry.", media_type="text/plain")
 
         # ── Serve chunk or metadata ───────────────────────────────────────────
         try:

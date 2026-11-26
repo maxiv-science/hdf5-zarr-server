@@ -24,7 +24,12 @@ pip install git+https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-server.git
 
 ### 2. Start the server
 
-The server holds **no fixed dataset** — sources are registered at runtime by path (`POST /open`)
+The server holds **no fixed dataset**. A file's zarr URL is its absolute path plus `.ome.zarr`, and the
+server opens the file on the first request for it, so the URL keeps working after a restart:
+
+```
+http://localhost:8000/mytoken/data/scan-0470/scan-0470_dxchange_recon.h5.ome.zarr
+```
 
 ```bash
 hdf5-zarr-serve --token mytoken
@@ -32,12 +37,13 @@ hdf5-zarr-serve --token mytoken
 
 ### 3. Open a file & get its zarr URL
 
-In another terminal, register a HDF5 file. The `hdf5-zarr-open` helper POSTs to the running server and prints the zarr URL:
+Opening a file first is optional, but reports any problems with it straight away. In another terminal, the
+`hdf5-zarr-open` helper POSTs to the running server and prints the zarr URL:
 
 ```bash
 hdf5-zarr-open /data/scan-0470/scan-0470_dxchange_recon.h5 --token mytoken
 
-# http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
+# http://localhost:8000/mytoken/data/scan-0470/scan-0470_dxchange_recon.h5.ome.zarr
 ```
 
 The pyramid structure and voxel size are auto-detected from the file's own layout and config heuristics (set in `defaults.yaml`).
@@ -58,7 +64,7 @@ curl -X POST 'http://localhost:8000/open?token=mytoken' \
 
 ```bash
 npm install -g @qim3d/volume-explorer
-volume-explorer --src 'http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr'
+volume-explorer --src 'http://localhost:8000/mytoken/data/scan-0470/scan-0470_dxchange_recon.h5.ome.zarr'
 # or run `volume-explorer` and paste the zarr URL into the app
 ```
 
@@ -68,7 +74,7 @@ Using your own deployment or the [online demo](https://neuroglancer-demo.appspot
 paste the zarr URL into the app:
 
 ```
-zarr3://http://localhost:8000/mytoken/89f0adbeb…/data.ome.zarr
+zarr3://http://localhost:8000/mytoken/data/scan-0470/scan-0470_dxchange_recon.h5.ome.zarr
 ```
 
 The store is Zarr v3 only, so viewers need Zarr v3 / OME-Zarr 0.5 support
@@ -99,9 +105,11 @@ Options:
 POST /open    {"path": "/abs/scan_recon.h5"}           -> {"handle", "scan_url"}
 POST /update  {"path"|"handle", target_chunk_mb?,      -> {"handle", "scan_url", "warnings"}
                pixel_size_um?, data_path?}
-GET   /<token>/<handle>/<name>.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
-GET   /<token>/<handle>/<name>.ome.zarr/<L>/zarr.json   -> level L array metadata
-GET   /<token>/<handle>/<name>.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
+POST /close   {"path"|"handle"}                        -> frees the file's handles until it's requested again
+GET   /<token>/abs/scan_recon.h5.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
+GET   /<token>/abs/scan_recon.h5.ome.zarr/<L>/zarr.json   -> level L array metadata
+GET   /<token>/abs/scan_recon.h5.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
+      (a file that isn't open is opened by the first such request)
 GET   /status                                         -> management page (served files, viewers, settings)
 ```
 

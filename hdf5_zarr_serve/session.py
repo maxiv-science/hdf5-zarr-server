@@ -3,7 +3,7 @@
 jupyter-server-proxy runs this as the managed process for the zarr server entry.
 It starts ``hdf5-zarr-serve`` on loopback with no token: every request reaches it
 through the proxy, which has already checked the Jupyter login, so served URLs
-are just ``.../zarr/<handle>/<name>.ome.zarr`` and stay the same across restarts.
+are just ``.../zarr/<absolute file path>.ome.zarr`` and stay the same across restarts.
 HDF5 files are opened at runtime by path via ``POST /open``.
 
 Run standalone for debugging:

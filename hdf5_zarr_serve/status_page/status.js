@@ -3,7 +3,7 @@
 // renders served-file cards + a recent-activity log.
 
 function viewerLinks(scanUrl) {
-  // scanUrl e.g. "/<token>/<handle>/<name>.ome.zarr". The viewer proxy paths
+  // scanUrl e.g. "/<token>/abs/path/scan_recon.h5.ome.zarr". The viewer proxy paths
   // are siblings of this page's own path (…/volume-explorer/ next to
   // …/zarr/ or …/zarr/status), hence the '../'. Mirrors the URL formats
   // hdf5-zarr-viewer-jupyterlab's right-click commands build.

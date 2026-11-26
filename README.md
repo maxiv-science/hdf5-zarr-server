@@ -24,7 +24,7 @@ pip install git+https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-server.git
 
 ### 2. Start the server
 
-The server holds **no fixed dataset**. A file's zarr URL is its absolute path plus `.ome.zarr`, and the
+The server holds **no fixed dataset**. A file's zarr URL is its absolute path (symlinks resolved) plus `.ome.zarr`, and the
 server opens the file on the first request for it, so the URL keeps working after a restart:
 
 ```

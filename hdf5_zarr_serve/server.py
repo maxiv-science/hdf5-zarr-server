@@ -127,7 +127,8 @@ def create_app(
         return None
 
     def _validate_path(source_path: str) -> str:
-        abspath = os.path.abspath(os.path.expanduser(source_path))
+        # Symlinks resolved, so a file has one path, handle and URL however it was reached
+        abspath = os.path.realpath(os.path.expanduser(source_path))
         if not os.path.isfile(abspath):
             raise FileNotFoundError(abspath)
         if not abspath.lower().endswith(_HDF5_EXTENSIONS):
@@ -390,9 +391,7 @@ def create_app(
             path = payload.get("path", "")
             if not path:
                 raise HTTPException(400, "Missing 'handle' or 'path'.")
-            handle = hashlib.sha256(
-                os.path.abspath(os.path.expanduser(path)).encode()
-            ).hexdigest()[:16]
+            handle = _handle_for(os.path.realpath(os.path.expanduser(path)))
         with _registry_lock:
             mapper = _registry.pop(handle, None)
             path = _registry_settings.pop(handle, {}).get("path", "")
@@ -493,7 +492,7 @@ def create_app(
         zarr_key = zarr_key or "zarr.json"
 
         # ── Look up the mapper, opening the file if it isn't open ─────────────
-        handle = _handle_for(os.path.abspath(source))
+        handle = _handle_for(os.path.realpath(source))
         m = get_mapper(handle)
         if m is None:
             try:

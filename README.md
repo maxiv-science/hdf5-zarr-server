@@ -99,9 +99,9 @@ Options:
 POST /open    {"path": "/abs/scan_recon.h5"}           -> {"handle", "scan_url"}
 POST /update  {"path"|"handle", target_chunk_mb?,      -> {"handle", "scan_url", "warnings"}
                pixel_size_um?, data_path?}
-GET   /<token>/<handle>/data.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
-GET   /<token>/<handle>/data.ome.zarr/<L>/zarr.json   -> level L array metadata
-GET   /<token>/<handle>/data.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
+GET   /<token>/<handle>/<name>.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
+GET   /<token>/<handle>/<name>.ome.zarr/<L>/zarr.json   -> level L array metadata
+GET   /<token>/<handle>/<name>.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
 GET   /status                                         -> management page (served files, viewers, settings)
 ```
 

@@ -4,9 +4,10 @@ The server holds no fixed source. Sources are registered at runtime by absolute
 path via ``POST /open``, which returns an opaque handle used in the zarr URL:
 
     POST /open  {"path": "/abs/path/scan_recon.h5"}
-      -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/data.ome.zarr"}
+      -> {"handle": "89f0adbeb…", "scan_url": "/<token>/<handle>/scan_recon.ome.zarr"}
 
-    GET  /<token>/<handle>/data.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
+    GET  /<token>/<handle>/<name>.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
+
 
 Chunk byte offsets come from each subfile's HDF5 chunk index, read whole in
 one pass on first use and cached on disk (see hdf5_zarr_serve.chunk_index) —
@@ -34,6 +35,7 @@ import os
 import threading
 import traceback
 from collections import OrderedDict, deque
+from urllib.parse import quote
 
 import anyio.to_thread
 import uvicorn
@@ -102,6 +104,12 @@ def create_app(
 
     def _handle_for(abspath: str) -> str:
         return hashlib.sha256(abspath.encode()).hexdigest()[:16]
+
+    def _scan_url(handle: str) -> str:
+        """Root URL of a registered file's store: /[<token>/]<handle>/<file stem>.ome.zarr."""
+        name = os.path.splitext(os.path.basename(_registry_settings[handle]["path"]))[0]
+        tok = f"{token}/" if token else ""
+        return f"/{tok}{handle}/{quote(name)}.ome.zarr"
 
     def _validate_path(source_path: str) -> str:
         abspath = os.path.abspath(os.path.expanduser(source_path))
@@ -256,8 +264,7 @@ def create_app(
             _log(f"REJECTED open {path}: {type(exc).__name__}: {exc}", level="error")
             traceback.print_exc()
             raise HTTPException(400, f"Could not open {os.path.basename(path)}: {exc}")
-        tok = f"{token}/" if token else ""
-        scan_url = f"/{tok}{handle}/data.ome.zarr"
+        scan_url = _scan_url(handle)
         # Echo the ready-to-use URL to the server console so a CLI user sees the result
         host = request.headers.get("host", "")
         full = f"{request.url.scheme}://{host}{scan_url}" if host else scan_url
@@ -275,7 +282,6 @@ def create_app(
         chunk shape), so the status page can show current values and the
         "physical -> served" aggregation hint.
         """
-        tok = f"{token}/" if token else ""
         with _registry_lock:
             out = []
             for h, m in _registry.items():
@@ -283,7 +289,7 @@ def create_app(
                 out.append({
                     "handle": h,
                     "path": s.get("path", ""),
-                    "scan_url": f"/{tok}{h}/data.ome.zarr",
+                    "scan_url": _scan_url(h),
                     "warnings": list(getattr(m, "warnings", []) or []),
                     "settings": {
                         "target_chunk_mb": s.get("target_chunk_mb"),
@@ -344,8 +350,7 @@ def create_app(
             _log(f"REJECTED update {path}: {type(exc).__name__}: {exc}", level="error")
             traceback.print_exc()
             raise HTTPException(400, f"Could not update {os.path.basename(path)}: {exc}")
-        tok = f"{token}/" if token else ""
-        scan_url = f"/{tok}{handle}/data.ome.zarr"
+        scan_url = _scan_url(handle)
         _log(f"updated {os.path.basename(path)}: {updates or '(rebuild)'}")
         warnings = list(getattr(get_mapper(handle), "warnings", []) or [])
         return {"handle": handle, "scan_url": scan_url, "warnings": warnings}

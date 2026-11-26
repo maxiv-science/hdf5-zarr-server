@@ -1,7 +1,9 @@
 """zarr-session — launch hdf5-zarr-serve for a JupyterHub session.
 
 jupyter-server-proxy runs this as the managed process for the zarr server entry.
-It starts ``hdf5-zarr-serve`` on a UID-derived port with a per-session token. 
+It starts ``hdf5-zarr-serve`` on loopback with no token: every request reaches it
+through the proxy, which has already checked the Jupyter login, so served URLs
+are just ``.../zarr/<handle>/data.ome.zarr`` and stay the same across restarts.
 HDF5 files are opened at runtime by path via ``POST /open``.
 
 Run standalone for debugging:
@@ -9,7 +11,6 @@ Run standalone for debugging:
 """
 import argparse
 import os
-import secrets
 import signal
 import subprocess
 
@@ -27,19 +28,9 @@ def main() -> int:
     p.add_argument("--port", type=int, default=_default_port(), help="Port the zarr server serves on (proxy-facing).")
     a = p.parse_args()
 
-    env = dict(os.environ)
-    # Per-session token shared into the served URLs; mint one unless pinned.
-    # Set ZARR_TOKEN="" (explicitly empty) to disable auth — handy for local
-    # testing, where token-free URLs are much easier to use by hand.
-    if "ZARR_TOKEN" not in env:
-        env["ZARR_TOKEN"] = secrets.token_urlsafe(16)
-
     proc = subprocess.Popen(
-        # HDF5 files are opened by path at runtime via POST /open (e.g. the
-        # right-click "open in viewer" action). 0.0.0.0 so the in-session
-        # Jupyter Server proxy can reach it.
-        ["hdf5-zarr-serve", "--host", "0.0.0.0", "--port", str(a.port)],
-        env=env,
+        # HDF5 files are opened by path at runtime via POST /open (e.g. the right-click "open in viewer" action).
+        ["hdf5-zarr-serve", "--host", "127.0.0.1", "--port", str(a.port)],
     )
 
     def _terminate(*_):

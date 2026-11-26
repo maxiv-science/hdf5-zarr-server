@@ -109,9 +109,18 @@ POST /close   {"path"|"handle"}                        -> frees the file's handl
 GET   /<token>/abs/scan_recon.h5.ome.zarr/zarr.json       -> group metadata (OME-Zarr 0.5 under "ome")
 GET   /<token>/abs/scan_recon.h5.ome.zarr/<L>/zarr.json   -> level L array metadata
 GET   /<token>/abs/scan_recon.h5.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
-      (a file that isn't open is opened by the first such request)
+GET   /<token>/abs/volume.zarr/<file>                     -> a file of a Zarr store on disk, with byte ranges
+      (a source that isn't open is opened by the first such request)
 GET   /status                                         -> management page (served files, viewers, settings)
 ```
+
+## Zarr stores on disk
+
+The server also serves Zarr stores that already exist as `.zarr` folders, such as InSegt3D's masks and
+predictions, so the viewers can open them the same way. `POST /open {"path": "/abs/volume.zarr"}` (or
+right-click → HDF5-Zarr in JupyterLab) lists the store on the status page, with its viewer links; its URL is
+the folder's real path, `/<token>/abs/volume.zarr`. The store's files are served as they are, with byte
+ranges, so readers can fetch single chunks out of shard files. The settings below apply to HDF5 files only.
 
 ## Per-file settings (`/update` and the status page)
 

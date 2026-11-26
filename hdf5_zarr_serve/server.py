@@ -1,13 +1,15 @@
-"""Serve HDF5 CT reconstructions as Zarr-compatible HTTP endpoints.
+"""Serve HDF5 CT reconstructions as Zarr-compatible HTTP endpoints, and Zarr stores
+already on disk as they are.
 
-The server holds no fixed source. A file's store URL is its absolute path plus
-``.ome.zarr``; the file is opened on the first request for it, so the URL works
-whenever the file is readable, also after a restart or after the file was closed:
+The server holds no fixed source. A source's URL is its real absolute path (symlinks
+resolved), plus ``.ome.zarr`` for an HDF5 file. A source is opened on the first request
+for it, so the URL works whenever it is readable, also after a restart or a close:
 
     GET  /[<token>/]abs/path/scan_recon.h5.ome.zarr/…   -> Zarr v3 / OME-Zarr 0.5 metadata and chunks
+    GET  /[<token>/]abs/path/volume.zarr/…              -> the store's files, with byte ranges
 
-``POST /open`` opens a file ahead of time (and reports problems with it), returning
-its store URL and a handle, which the status page uses to address it:
+``POST /open`` opens a source ahead of time (and reports problems with it), returning
+its URL and a handle, which the status page uses to address it:
 
     POST /open  {"path": "/abs/path/scan_recon.h5"}
       -> {"handle": "89f0adbeb…", "scan_url": "/<token>/abs/path/scan_recon.h5.ome.zarr"}
@@ -36,6 +38,7 @@ import datetime
 import hashlib
 import json as _json
 import os
+import re
 import threading
 import traceback
 from collections import OrderedDict, deque
@@ -45,6 +48,7 @@ import anyio.to_thread
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -53,7 +57,41 @@ from .config import load_config
 from .lazy import LazyHdf5Mapper
 
 _HDF5_EXTENSIONS = (".h5", ".hdf5", ".nxs")
-_STORE_SUFFIX = ".ome.zarr"  # appended to a file's path to give its store URL
+_STORE_SUFFIX = ".ome.zarr"  # appended to an HDF5 file's path to give its store URL
+_ZARR_SUFFIX = ".zarr"  # a Zarr store on disk is a folder named like this
+_ZARR_METADATA = ("zarr.json", ".zgroup", ".zarray")  # one of these marks a folder as a Zarr store
+
+
+# "bytes=-N-<anything>": what zarrita sends for the last N bytes of a file whose size it read as 0
+_ZERO_SIZE_SUFFIX_RANGE = re.compile(rb"bytes=-(\d+)-.*")
+
+
+class _StoreFileResponse(FileResponse):
+    """FileResponse that reads "bytes=-N-…" as the last N bytes ("bytes=-N").
+
+    zarrita (used by Volume Explorer) reads a shard's index by asking HEAD for the
+    file size, then requesting bytes=<size - N>-<…>. jupyter-server-proxy answers
+    HEAD with Content-Length: 0, so the request arrives as e.g. bytes=-8196--8197.
+    """
+
+    async def __call__(self, scope, receive, send):
+        headers = []
+        for name, value in scope["headers"]:
+            match = _ZERO_SIZE_SUFFIX_RANGE.fullmatch(value) if name == b"range" else None
+            headers.append((name, b"bytes=-" + match.group(1) if match else value))
+        await super().__call__({**scope, "headers": headers}, receive, send)
+
+
+class ZarrDirectory:
+    """A Zarr store already on disk, served file by file. It has no settings and holds no open files."""
+
+    warnings: list = []
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def close(self) -> None:
+        pass
 _STATUS_PAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_page")
 
 
@@ -111,34 +149,46 @@ def create_app(
         return hashlib.sha256(abspath.encode()).hexdigest()[:16]
 
     def _scan_url(handle: str) -> str:
-        """Root URL of a registered file's store: /[<token>/]<absolute file path>.ome.zarr."""
+        """Root URL of a registered source: /[<token>/]<absolute path>, plus .ome.zarr for an HDF5 file."""
+        path = _registry_settings[handle]["path"]
         tok = f"{token}/" if token else ""
-        return f"/{tok}{quote(_registry_settings[handle]['path'].lstrip('/'))}{_STORE_SUFFIX}"
+        suffix = "" if path.lower().endswith(_ZARR_SUFFIX) else _STORE_SUFFIX
+        return f"/{tok}{quote(path.lstrip('/'))}{suffix}"
 
     def _split_store_path(path: str) -> tuple[str, str] | None:
-        """'abs/path/scan.h5.ome.zarr/<key>' -> ('/abs/path/scan.h5', '<key>'); None if no
-        path segment names an HDF5 file's store."""
-        suffixes = tuple(ext + _STORE_SUFFIX for ext in _HDF5_EXTENSIONS)
+        """Source path and key of a data URL path: 'abs/path/scan.h5.ome.zarr/<key>' ->
+        ('/abs/path/scan.h5', '<key>'), 'abs/path/volume.zarr/<key>' -> ('/abs/path/volume.zarr',
+        '<key>'). None if no path segment ends in .zarr."""
+        hdf5_suffixes = tuple(ext + _STORE_SUFFIX for ext in _HDF5_EXTENSIONS)
         parts = path.split("/")
         for i, part in enumerate(parts):
-            if part.lower().endswith(suffixes):
-                source = "/" + "/".join(parts[:i] + [part[: -len(_STORE_SUFFIX)]])
-                return source, "/".join(parts[i + 1:])
+            if part.lower().endswith(_ZARR_SUFFIX):
+                store = "/" + "/".join(parts[: i + 1])
+                key = "/".join(parts[i + 1:])
+                if part.lower().endswith(hdf5_suffixes) and not os.path.isdir(store):
+                    return store[: -len(_STORE_SUFFIX)], key
+                return store, key
         return None
 
     def _validate_path(source_path: str) -> str:
-        # Symlinks resolved, so a file has one path, handle and URL however it was reached
+        # Symlinks resolved, so a source has one path, handle and URL however it was reached
         abspath = os.path.realpath(os.path.expanduser(source_path))
+        if os.path.isdir(abspath) and abspath.lower().endswith(_ZARR_SUFFIX):
+            if not any(os.path.isfile(os.path.join(abspath, name)) for name in _ZARR_METADATA):
+                raise ValueError(f"Not a Zarr store: {os.path.basename(abspath)} has no zarr.json.")
+            return abspath
         if not os.path.isfile(abspath):
             raise FileNotFoundError(abspath)
         if not abspath.lower().endswith(_HDF5_EXTENSIONS):
             raise ValueError(
                 f"Unsupported file type: {os.path.basename(abspath)} — expected an HDF5 file "
-                f"({', '.join(_HDF5_EXTENSIONS)})."
+                f"({', '.join(_HDF5_EXTENSIONS)}) or a {_ZARR_SUFFIX} folder."
             )
         return abspath
 
     def _build_mapper(settings: dict):
+        if os.path.isdir(settings["path"]):
+            return ZarrDirectory(settings["path"])
         target_bytes = int(round((settings.get("target_chunk_mb") or 0) * 1024 * 1024))
         pixel_um = settings.get("pixel_size_um")
         pixel_m = pixel_um * 1e-6 if pixel_um else None
@@ -163,6 +213,8 @@ def create_app(
         (handle = sha256(path)); settings are its only mutable state.
         """
         abspath = _validate_path(source_path)
+        if updates is not None and os.path.isdir(abspath):
+            raise ValueError("Settings apply to HDF5 files only; a Zarr store is served as it is.")
         handle = _handle_for(abspath)
         with _registry_lock:
             if updates is None and handle in _registry:
@@ -192,7 +244,8 @@ def create_app(
             _registry_settings[handle] = settings
             # On an /update-driven rebuild the /update handler logs the user-facing "updated …: {changes}" line
             if not (updates and is_reload):
-                _log(f"{'reloaded' if is_reload else 'loaded'} {abspath} (lazy HDF5 mode)")
+                kind = "Zarr store" if isinstance(mapper, ZarrDirectory) else "lazy HDF5 mode"
+                _log(f"{'reloaded' if is_reload else 'loaded'} {abspath} ({kind})")
             for w in getattr(mapper, "warnings", []) or []:
                 _log(f"{os.path.basename(abspath)}: {w}", level="warning")
             # Evict least-recently-used beyond the cap; close its handles.
@@ -251,7 +304,8 @@ def create_app(
         """Register a data source by absolute path; return its handle + zarr URL.
 
         Body: {"path": "/abs/path/scan_recon.h5"} — chunk offsets are resolved
-        lazily from the HDF5 chunk index. The server reads any file the
+        lazily from the HDF5 chunk index — or {"path": "/abs/path/volume.zarr"},
+        a Zarr store on disk, served as it is. The server reads any file the
         invoking user can read (it runs as that user). Used by the viewer /
         the JupyterLab right-click action.
 
@@ -304,6 +358,7 @@ def create_app(
                 s = _registry_settings.get(h, {})
                 out.append({
                     "handle": h,
+                    "kind": "zarr" if isinstance(m, ZarrDirectory) else "hdf5",
                     "path": s.get("path", ""),
                     "scan_url": _scan_url(h),
                     "warnings": list(getattr(m, "warnings", []) or []),
@@ -403,6 +458,21 @@ def create_app(
         _log(f"closed {path or handle}")
         return {"closed": True, "handle": handle, "path": path}
 
+    def _store_file(store: str, key: str) -> Response:
+        """A file of a Zarr store on disk. FileResponse answers HEAD with the size and serves
+        byte ranges, which readers use to fetch single chunks out of shard files."""
+        parts = key.split("/")
+        target = os.path.join(store, *parts)
+        if any(part in ("", ".", "..") for part in parts) or not os.path.isfile(target):
+            return Response(status_code=404)
+        is_meta = parts[-1] in _ZARR_METADATA + (".zattrs",)
+        return _StoreFileResponse(
+            target,
+            media_type="application/json" if is_meta else "application/octet-stream",
+            # Stores such as InSegt3D's masks change while open, so a cached copy must be rechecked
+            headers={"Cache-Control": "no-cache"},
+        )
+
     # Static assets (status.css / status.js) for the management page, mounted
     # under a dedicated prefix so they don't collide with the data catch-all
     # route below. The page itself references them with a relative path
@@ -462,7 +532,7 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/{full_path:path}")
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
     def read_chunk(full_path: str) -> Response:
         if full_path == "":
             # The server root (e.g. the jupyter-server-proxy launcher tile at
@@ -480,18 +550,19 @@ def create_app(
                 return Response(status_code=401)
             full_path = full_path[len(prefix):]
 
-        # ── Source file + zarr key: <absolute file path>.ome.zarr/<key> ───────
+        # ── Source + key: <HDF5 file path>.ome.zarr/<key> or <store path>.zarr/<key> ──
         found = _split_store_path(full_path)
         if found is None:
             return Response(
                 status_code=404,
-                content=f"Not a store URL: expected /<absolute path of an HDF5 file>{_STORE_SUFFIX}/…",
+                content=f"Not a store URL: expected /<absolute path of an HDF5 file>{_STORE_SUFFIX}/… "
+                        f"or /<absolute path of a Zarr store>{_ZARR_SUFFIX}/…",
                 media_type="text/plain",
             )
         source, zarr_key = found
         zarr_key = zarr_key or "zarr.json"
 
-        # ── Look up the mapper, opening the file if it isn't open ─────────────
+        # ── Look up the mapper, opening the source if it isn't open ───────────
         handle = _handle_for(os.path.realpath(source))
         m = get_mapper(handle)
         if m is None:
@@ -509,6 +580,9 @@ def create_app(
             m = get_mapper(handle)
             if m is None:  # closed again by other files opening meanwhile
                 return Response(status_code=503, content="Too many files open, retry.", media_type="text/plain")
+
+        if isinstance(m, ZarrDirectory):
+            return _store_file(m.path, zarr_key)
 
         # ── Serve chunk or metadata ───────────────────────────────────────────
         try:

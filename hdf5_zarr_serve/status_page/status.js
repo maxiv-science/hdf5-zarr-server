@@ -205,10 +205,13 @@ async function refreshFiles() {
       });
     }
 
+    // A Zarr store is served as it is, so only HDF5 files have settings.
+    if (f.kind === "zarr") node.querySelector(".settings").remove();
+
     // Append first, then wire the LIVE card element — a document fragment is
     // emptied by appendChild, so querying `node` afterwards returns nulls.
     list.appendChild(node);
-    wireSettings(list.lastElementChild, f);
+    if (f.kind !== "zarr") wireSettings(list.lastElementChild, f);
   }
 
   focusHashCard();

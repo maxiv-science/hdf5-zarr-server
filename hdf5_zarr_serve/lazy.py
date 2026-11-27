@@ -94,36 +94,15 @@ class _Level:
 
 
 class _SkipLevel(Exception):
-    """A candidate pyramid level that cannot be byte-served (contiguous or
-    image-stack chunking). Carries the shape/chunks resolved so far so the
-    status page can list it as a non-servable row."""
+    """A candidate pyramid level that cannot be byte-served (contiguous, so no
+    chunk index). Carries the shape/chunks resolved so far so the status page
+    can list it as a non-servable row."""
 
     def __init__(self, reason: str, shape=None, chunks=None):
         super().__init__(reason)
         self.reason = reason
         self.shape = list(shape) if shape is not None else None
         self.chunks = list(chunks) if chunks is not None else None
-
-
-# A chunk this many times larger in-plane than in z is an "image stack" (stored as thin z-slabs), not a spatial block.
-_IMAGE_STACK_ASPECT = 1e6
-
-
-def _is_image_stack_chunk(chunk_shape: tuple, global_shape: tuple) -> bool:
-    """True if the stored chunk is a thin z-slab (image-stack layout), not a spatial block.
-
-    Such a level is unusable for volumetric viewing: every chunk is a whole (or
-    near-whole) z-slice, so loading any sub-volume drags in enormous chunks that
-    are mostly discarded, and there is one chunk row per z-plane. We skip it like
-    a contiguous level (the finer, spatially-chunked pyramid levels remain).
-
-    Signal: the chunk is thin in z but broad in-plane — the in-plane area vastly
-    exceeds the z depth. Measured as ``(cy*cx) / cz`` (voxels of plane per z
-    layer) crossing ``_IMAGE_STACK_ASPECT``. A cubic block stays far below it;
-    a 1-thick slab of a large plane sits far above.
-    """
-    cz, cy, cx = chunk_shape
-    return (cy * cx) / max(1, cz) >= _IMAGE_STACK_ASPECT
 
 
 def _discover_candidates(
@@ -349,9 +328,8 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
             )
 
     # Servability checks look at one leaf only, *before* the full VDS walk: the
-    # walk opens every subfile, and a skipped level (e.g. a 64-subfile
-    # image-stack full-res) would otherwise cost one remote open per subfile
-    # just to be thrown away.
+    # walk opens every subfile, and a skipped level would otherwise cost one
+    # remote open per subfile just to be thrown away.
     _, fpath0, dset0 = _first_physical_source(h5_path, ds_key)
     with h5py.File(fpath0, "r") as f:
         leaf = f[dset0]
@@ -361,11 +339,9 @@ def _build_level(h5_path: str, ds_key: str, target_chunk_bytes: int = 0) -> _Lev
         chunk_shape = tuple(leaf_chunks)
         dtype = leaf.dtype
         compressor = _hdf5_compressor(leaf)
-    if _is_image_stack_chunk(chunk_shape, tuple(global_shape)):
-        raise _SkipLevel(
-            "image-stack chunking (z-slices, not spatial blocks)",
-            shape=global_shape, chunks=chunk_shape,
-        )
+    # A level stored as whole z-slices (chunks like 1×Y×X) is served as it is, one
+    # slice per chunk: cheap for z-slice views, and viewers pick a coarser,
+    # block-chunked level for 3-D.
 
     # One VDS walk per level (opens the master + each subfile once).
     sources = sorted(_physical_sources(h5_path, ds_key), key=lambda s: s[0])
@@ -434,7 +410,7 @@ class LazyHdf5Mapper:
         self._base_data_path: str = base_key
 
         # Build each candidate level, skipping any that can't be byte-served
-        # (contiguous/unchunked, or image-stack chunking). Skipped levels are
+        # (contiguous/unchunked). Skipped levels are
         # recorded (with reason + shape/chunks when known) so the status page
         # can list them as non-servable rows.
         self._levels: list[_Level] = []
@@ -442,7 +418,7 @@ class LazyHdf5Mapper:
         kept: list[tuple[int, str]] = []
         for factor, ds_key in candidates:
             try:
-                # single VDS walk and raises _SkipLevel for non-servable levels (contiguous / image-stack), 
+                # single VDS walk and raises _SkipLevel for non-servable (contiguous) levels, 
                 # carrying the shape/chunks it already resolved for the status table.
                 level = _build_level(self._h5_path, ds_key, target_chunk_bytes)
                 self._levels.append(level)
@@ -753,7 +729,7 @@ class LazyHdf5Mapper:
                 "compression": self._compression_label(lvl.compressor),
                 "servable": True,
             })
-        # Non-servable candidate levels (contiguous / image-stack), so the UI can
+        # Non-servable (contiguous) candidate levels, so the UI can
         # show them greyed-out with a reason instead of silently omitting them.
         for sk in self._skipped:
             out.append({
@@ -776,7 +752,7 @@ class LazyHdf5Mapper:
 
         ``data_path`` is the *base* dataset the pyramid was discovered from
         (e.g. 'exchange/data'), not always the served level-0 key — those differ if
-        the base is skipped as image-stack and a coarser sibling becomes level 0.
+        the base is contiguous (skipped) and a coarser sibling becomes level 0.
         """
         lvl0 = self._levels[0] if self._levels else None
         return {

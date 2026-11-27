@@ -1,9 +1,11 @@
 """zarr-session — launch hdf5-zarr-serve for a JupyterHub session.
 
 jupyter-server-proxy runs this as the managed process for the zarr server entry.
-It starts ``hdf5-zarr-serve`` on loopback with no token: every request reaches it
-through the proxy, which has already checked the Jupyter login, so served URLs
+It starts ``hdf5-zarr-serve`` on loopback with no token: requests from the browser reach
+it through the proxy, which has already checked the Jupyter login, so served URLs
 are just ``.../zarr/<absolute file path>.ome.zarr`` and stay the same across restarts.
+It listens on ``default_port()``, fixed per user, so programs in the same session can
+also read it directly at ``http://127.0.0.1:<port>/<absolute file path>.ome.zarr``.
 HDF5 files are opened at runtime by path via ``POST /open``.
 
 Run standalone for debugging:
@@ -15,8 +17,10 @@ import signal
 import subprocess
 
 
-def _default_port() -> int:
-    # UID-derived so co-tenants on a node don't collide (mirrors SnakePit).
+def default_port() -> int:
+    """The session's zarr server port: fixed per user, so programs in the same session
+    can read it directly on loopback instead of through the proxy. 
+    UID-derived so co-tenants on a node don't collide."""
     try:
         return 8200 + (os.getuid() % 500)
     except AttributeError:
@@ -25,7 +29,7 @@ def _default_port() -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Launch hdf5-zarr-serve (registry mode) for a session.")
-    p.add_argument("--port", type=int, default=_default_port(), help="Port the zarr server serves on (proxy-facing).")
+    p.add_argument("--port", type=int, default=default_port(), help="Port the zarr server serves on (proxy-facing).")
     a = p.parse_args()
 
     proc = subprocess.Popen(

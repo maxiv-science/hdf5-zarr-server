@@ -13,6 +13,8 @@ server (a labextension or the launcher does this).
 import os
 import sys
 
+from .session import default_port
+
 
 _ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_page", "icons")
 
@@ -38,6 +40,8 @@ def setup_zarr():
     """
     entry = {
         "command": ["zarr-session", "--port", "{port}"],
+        # A fixed port, so programs in the same session can bypass the proxy (see session.default_port)
+        "port": default_port(),
         "timeout": 60,
         "new_browser_tab": False,
         "launcher_entry": {"enabled": True, "title": "HDF5-Zarr Server"},

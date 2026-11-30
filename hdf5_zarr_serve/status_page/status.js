@@ -3,25 +3,24 @@
 // renders served-file cards + a recent-activity log.
 
 function viewerLinks(scanUrl) {
-  // scanUrl e.g. "/<token>/<handle>/data.ome.zarr". The viewer proxy paths
+  // scanUrl e.g. "/<token>/abs/path/scan_recon.h5.ome.zarr". The viewer proxy paths
   // are siblings of this page's own path (…/volume-explorer/ next to
   // …/zarr/ or …/zarr/status), hence the '../'. Mirrors the URL formats
   // hdf5-zarr-viewer-jupyterlab's right-click commands build.
   const zarrFull = new URL("." + scanUrl, window.location.href).href;
   const state = JSON.stringify({
-    layers: [{ type: "image", source: "zarr2://" + zarrFull, name: scanUrl }],
+    layers: [{ type: "image", source: "zarr3://" + zarrFull, name: scanUrl }],
     layout: "4panel"
   });
   const ve = "../volume-explorer/?src=" + encodeURIComponent(zarrFull) + "&scale=last";
   return {
     data: zarrFull,
     ve: ve,
-    ng: "../neuroglancer/#!" + encodeURIComponent(state),
-    itk: "../itk-vtk-viewer/?image=" + encodeURIComponent(zarrFull)
+    ng: "../neuroglancer/#!" + encodeURIComponent(state)
   };
 }
 
-// numpy dtype string ("<u2", "<f4", …) → itemsize in bytes.
+// numpy dtype string ("<u2", "<f4", …) -> itemsize in bytes.
 function dtypeBytes(dt) {
   const m = /(\d+)$/.exec(dt || "");
   return m ? parseInt(m[1], 10) : 0;
@@ -191,7 +190,6 @@ async function refreshFiles() {
     dataLink.textContent = links.data;
     node.querySelector(".ve").href = links.ve;
     node.querySelector(".ng").href = links.ng;
-    node.querySelector(".itk").href = links.itk;
 
     node.querySelector(".stop").dataset.handle = f.handle;
 
@@ -207,10 +205,13 @@ async function refreshFiles() {
       });
     }
 
+    // A Zarr store is served as it is, so only HDF5 files have settings.
+    if (f.kind === "zarr") node.querySelector(".settings").remove();
+
     // Append first, then wire the LIVE card element — a document fragment is
     // emptied by appendChild, so querying `node` afterwards returns nulls.
     list.appendChild(node);
-    wireSettings(list.lastElementChild, f);
+    if (f.kind !== "zarr") wireSettings(list.lastElementChild, f);
   }
 
   focusHashCard();

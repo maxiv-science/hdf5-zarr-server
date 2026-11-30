@@ -59,13 +59,3 @@ hdf5:
     - hdf5_path: /
       attribute: dx
       unit: m
-
-server:
-  default_host: "0.0.0.0"
-  default_port: 8000
-  # Allowed CORS origins.  "*" is appropriate when a reverse proxy enforces auth.
-  # Restrict to specific origins for deployments without a proxy, e.g.:
-  #   cors_origins:
-  #     - "https://viewer.facility.org"
-  cors_origins:
-    - "*"

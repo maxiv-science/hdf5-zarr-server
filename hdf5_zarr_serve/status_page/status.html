@@ -4,19 +4,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="stylesheet" href="status.css" />
 <h1>hdf5-zarr-serve</h1>
-<p class="sub">Serve an HDF5 file as OME-Zarr, then open it in a viewer, adjust settings, or stop it.</p>
+<p class="sub">Serve an HDF5 file as OME-Zarr, or a Zarr store as it is, then open it in a viewer, adjust settings, or stop it.
+  <a href="docs" target="_blank" rel="noopener">API docs</a></p>
 
 <form id="open-form">
   <input id="open-path" type="text"
-         placeholder="Absolute path to an HDF5 file" />
+         placeholder="Absolute path to an HDF5 file or a .zarr folder" />
   <button type="submit">Open</button>
   <span id="open-note"></span>
 </form>
 
 <div id="list"></div>
 <p id="empty" hidden>
-  No files are being served yet. Paste an HDF5 file path above and press
-  <strong>Open</strong> &mdash; or right-click a <code>*_recon.h5</code> file in JupyterLab.
+  Nothing is being served yet. Paste the path of an HDF5 file or a <code>.zarr</code> folder above and
+  press <strong>Open</strong> &mdash; or right-click one in JupyterLab.
 </p>
 
 <h2>Recent activity</h2>
@@ -31,8 +32,6 @@
         <img src="./status-assets/icons/volume-explorer.svg" alt="" />Volume Explorer</a>
       <a class="ng" target="_blank" rel="noopener">
         <img src="./status-assets/icons/neuroglancer.svg" alt="" />Neuroglancer</a>
-      <a class="itk" target="_blank" rel="noopener">
-        <img src="./status-assets/icons/itk-vtk-viewer.svg" alt="" />ITK/VTK Viewer</a>
       <button class="stop">stop serving</button>
     </div>
     <div class="warn" hidden></div>

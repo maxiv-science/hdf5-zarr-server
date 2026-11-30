@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=68", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdf5-zarr-serve"
-version = "0.3.0"
-description = "Serve HDF5 CT reconstruction pyramids as OME-Zarr over HTTP (no data copy)"
+dynamic = ["version"]  # from the git tag, via setuptools-scm
+description = "Serve HDF5 CT reconstruction pyramids as OME-Zarr over HTTP (no data copy), and Zarr stores on disk"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -25,15 +25,16 @@ dependencies = [
     "h5py>=3.9",
     "numcodecs>=0.12",
     "fastapi>=0.110",
+    "starlette>=0.39",  # byte ranges in FileResponse, for serving Zarr stores
     "uvicorn[standard]>=0.27",
     "pyyaml>=6.0",
-    "anyio>=4.13",
-    "numpy>=2.5",
+    "anyio>=4",
+    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
 neuroglancer = ["neuroglancer"]
-dev          = ["pytest", "httpx", "ruff"]
+dev          = ["pytest", "httpx", "ruff", "zarr>=3"]
 # To host inside JupyterHub via jupyter-server-proxy (zarr server + volume-explorer).
 jupyterhub   = ["jupyter-server-proxy>=4"]
 # volume-explorer is a JavaScript/npm tool; see viewers/volume-explorer/ in ome-zarr-viewer
@@ -41,14 +42,12 @@ jupyterhub   = ["jupyter-server-proxy>=4"]
 [project.scripts]
 hdf5-zarr-serve   = "hdf5_zarr_serve.server:main"
 hdf5-zarr-open    = "hdf5_zarr_serve.open_cli:main"
-zarr-session      = "hdf5_zarr_serve.session:main"
 
 # jupyter-server-proxy discovers proxied apps via this entry-point group.
 [project.entry-points.jupyter_serverproxy_servers]
 zarr            = "hdf5_zarr_serve.jupyter_proxy:setup_zarr"
 volume-explorer = "hdf5_zarr_serve.jupyter_proxy:setup_volume_explorer"
 neuroglancer    = "hdf5_zarr_serve.jupyter_proxy:setup_neuroglancer"
-itk-vtk-viewer  = "hdf5_zarr_serve.jupyter_proxy:setup_itk_vtk_viewer"
 
 [project.urls]
 Repository = "https://github.com/maxiv-science/hdf5-zarr-serve"
@@ -58,6 +57,8 @@ include = ["hdf5_zarr_serve*"]
 
 [tool.setuptools.package-data]
 hdf5_zarr_serve = ["defaults.yaml", "status_page/*", "status_page/icons/*"]
+
+[tool.setuptools_scm]
 
 [tool.ruff]
 line-length = 100

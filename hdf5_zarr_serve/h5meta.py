@@ -1,6 +1,6 @@
-"""Shared HDF5 introspection helpers for lazy OME-Zarr serving.
+"""Shared HDF5 introspection helpers for serving HDF5 as OME-Zarr.
 
-Dataset discovery, pixel-size resolution, HDF5-filter → numcodecs mapping, and
+Dataset discovery, pixel-size resolution, HDF5-filter -> numcodecs mapping, and
 virtual-dataset (VDS) resolution to physical chunked subfiles.
 """
 
@@ -170,34 +170,131 @@ def resolve_pixel_size(
     return pixel_size
 
 
+def _attr_text(attrs, name: str) -> Optional[str]:
+    """A string attribute (h5py hands back str or bytes), or None."""
+    if name not in attrs:
+        return None
+    v = attrs[name]
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", "replace")
+    if not isinstance(v, str):
+        return None
+    return v.strip() or None
+
+
+def _attr_pair(attrs, name: str) -> Optional[list[float]]:
+    """A [low, high] attribute with low < high, both finite, or None."""
+    if name not in attrs:
+        return None
+    try:
+        lo, hi = (float(v) for v in attrs[name])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        return None
+    return [lo, hi]
+
+
+def _attr_color(attrs, name: str) -> Optional[str]:
+    """A bare RRGGBB attribute, upper-cased, or None. omero takes exactly that —
+    no leading '#', no colour names."""
+    v = _attr_text(attrs, name)
+    if v is None or not re.fullmatch(r"[0-9A-Fa-f]{6}", v):
+        return None
+    return v.upper()
+
+
+def _rejected(attrs, parsed: dict) -> list[str]:
+    """One line per root attribute that is present but was dropped as malformed."""
+    out = []
+    for k, v in parsed.items():
+        if v is None and k in attrs:
+            raw = attrs[k]
+            raw = raw.tolist() if hasattr(raw, "tolist") else raw
+            out.append(f"Ignored malformed attribute /@{k} = {raw!r}.")
+    return out
+
+
+def read_display_metadata(h5_path: str) -> tuple[dict, list[str]]:
+    """Root-group attributes that enrich the served OME-NGFF metadata, and
+    one line per attribute dropped as malformed.
+
+    All optional - the layout multiscale-snake writes. A file without them
+    (every file predating them, reconblazer's VDS masters) yields all-None and
+    serves exactly as before:
+
+      downscale_method   how the levels were reduced ('box', 'nearest', …)
+      display_label      channel name
+      display_color      RRGGBB
+      display_window     [start, end] initial contrast, in STORED units
+      display_range      [min, max] the window may span, in stored units
+
+    A malformed value is dropped rather than failing the open — these only
+    decorate a volume that is servable without them — and reported, which the
+    mapper turns into warnings, so a writer learns why its colour or window did
+    not appear.
+    """
+    with h5py.File(h5_path, "r") as f:
+        a = f.attrs
+        meta = {
+            "downscale_method": _attr_text(a, "downscale_method"),
+            "display_label": _attr_text(a, "display_label"),
+            "display_color": _attr_color(a, "display_color"),
+            "display_window": _attr_pair(a, "display_window"),
+            "display_range": _attr_pair(a, "display_range"),
+        }
+        return meta, _rejected(a, meta)
+
+
 _BLOSC_CNAMES = ["blosclz", "lz4", "lz4hc", "snappy", "zlib", "zstd"]
 
+# HDF5 filter ids, for naming a pipeline that cannot be served
+_FILTER_NAMES = {
+    1: "deflate", 2: "shuffle", 3: "fletcher32", 4: "szip", 5: "nbit", 6: "scaleoffset",
+    32000: "lzf", 32001: "blosc", 32004: "lz4", 32008: "bitshuffle", 32015: "zstd",
+}
 
-def _hdf5_compressor(ds) -> Optional[dict]:
-    """numcodecs-compatible compressor dict from an h5py dataset's filter pipeline."""
+
+def hdf5_compressor(ds) -> Optional[dict]:
+    """numcodecs config of a dataset's compression: None (uncompressed), blosc, or
+    zlib (HDF5 DEFLATE stores zlib-format streams, not gzip-framed ones).
+
+    Only those, alone, are understood. Any other pipeline raises ValueError: serving
+    it as one of these would give the reader wrong values without an error. That
+    includes h5py's common ``compression="gzip", shuffle=True``, which is the
+    filters shuffle + deflate.
+    """
     props = ds.id.get_create_plist()
-    for i in range(props.get_nfilters()):
-        fid, _flags, cd_values, _name = props.get_filter(i)
+    filters = [props.get_filter(i) for i in range(props.get_nfilters())]
+    if not filters:
+        return None
+    if len(filters) == 1:
+        fid, _flags, cd_values, _name = filters[0]
         if fid == 32001:  # Blosc
             clevel = cd_values[4] if len(cd_values) > 4 else 1
             shuffle = cd_values[5] if len(cd_values) > 5 else 1
             cname_i = cd_values[6] if len(cd_values) > 6 else 1
             cname = _BLOSC_CNAMES[cname_i] if cname_i < len(_BLOSC_CNAMES) else "lz4"
-            return {"id": "blosc", "cname": cname, "clevel": int(clevel), "shuffle": int(shuffle), "blocksize": 0}
-        if fid == 1:  # DEFLATE — HDF5 stores zlib-format streams (not gzip-framed)
+            return {"id": "blosc", "cname": cname, "clevel": int(clevel),
+                    "shuffle": int(shuffle), "blocksize": 0}
+        if fid == 1:
             level = cd_values[0] if cd_values else 4
             return {"id": "zlib", "level": int(level)}
-    return None
+    names = " + ".join(_FILTER_NAMES.get(f[0], f"filter {f[0]}") for f in filters)
+    raise ValueError(
+        f"unsupported HDF5 compression ({names}); only blosc or deflate on its own "
+        "can be served"
+    )
 
 
-def _downscale_factor_from_key(key: str) -> int:
-    """Factor from a dataset key like 'exchange/data_02' → 2 (0 if none)."""
+def downscale_factor_from_key(key: str) -> int:
+    """Factor from a dataset key like 'exchange/data_02' -> 2 (0 if none)."""
     m = re.search(r"_(\d+)$", key)
     return int(m.group(1)) if m else 0
 
 
-def _first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
-    """Like ``_physical_sources`` but follows only the first VDS mapping at each
+def first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
+    """Like ``physical_sources`` but follows only the first VDS mapping at each
     layer: one leaf, opening one file per nesting level instead of all of them.
     Enough to read the chunk shape / dtype / codec the subfiles share."""
     with h5py.File(file_path, "r") as hf:
@@ -208,10 +305,10 @@ def _first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
         child, child_dset = vs.file_name, vs.dset_name
     base = os.path.dirname(os.path.abspath(file_path))
     child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
-    return _first_physical_source(child_path, child_dset)
+    return first_physical_source(child_path, child_dset)
 
 
-def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
+def physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
     """Recurse through (possibly nested) VDS to the physical chunked subfiles.
 
     Returns [(global_z_start, abs_path, dset_name), …], accumulating each VDS
@@ -229,5 +326,5 @@ def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
     out = []
     for zs, child, child_dset in vsmaps:
         child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
-        out.extend(_physical_sources(child_path, child_dset, z_offset + zs))
+        out.extend(physical_sources(child_path, child_dset, z_offset + zs))
     return out

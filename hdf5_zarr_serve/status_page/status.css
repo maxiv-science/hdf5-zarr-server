@@ -326,7 +326,7 @@ table.levels th {
 table.levels tbody tr:last-child td {
   border-bottom: none;
 }
-/* Non-servable level (contiguous / image-stack) */
+/* Non-servable (contiguous) level */
 table.levels tr.skipped td {
   color: var(--muted);
   font-style: italic;

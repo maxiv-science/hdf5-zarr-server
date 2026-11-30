@@ -1,12 +1,10 @@
-"""Configuration loading for hdf5-zarr-serve.
+"""Configuration for hdf5-zarr-serve: the HDF5 detection rules (data_paths,
+pixel_size_sources).
 
-Config resolution:
-  1. Built-in defaults (hdf5_zarr_serve/defaults.yaml, packaged with the library)
-  2. Overrides from a file passed *explicitly* via --config (nothing is
-     auto-discovered from the working directory)
-
-User config is shallow-merged onto defaults: only the keys you specify are
-overridden; everything else falls back to the packaged defaults.
+The packaged defaults (defaults.yaml) apply unless the server is started with
+``--config FILE``; that file is merged onto the defaults and becomes the
+configuration for the whole process. Only the keys it sets change; a list
+replaces the default list wholesale.
 """
 
 from __future__ import annotations
@@ -18,38 +16,30 @@ import yaml
 
 _DEFAULTS_FILE = Path(__file__).parent / "defaults.yaml"
 
-# Module-level cache so the file is only parsed once per process
+# The process's configuration, parsed once
 _cache: Optional[dict] = None
 
 
-def load_config(config_path: Optional[str] = None, *, force_reload: bool = False) -> dict:
-    """Return the merged configuration dict.
+def load_config(config_path: Optional[str] = None) -> dict:
+    """The configuration: the defaults, merged with ``config_path`` when given.
 
-    Parameters
-    ----------
-    config_path:
-        Explicit path to a YAML override file.
-    force_reload:
-        Bypass the in-process cache (useful in tests).
+    Loading with a path replaces the process's configuration, so every later
+    ``load_config()`` (e.g. in each file's mapper) sees the override.
     """
     global _cache
-    if _cache is not None and not force_reload and config_path is None:
+    if _cache is not None and config_path is None:
         return _cache
 
     with open(_DEFAULTS_FILE) as fh:
         config = yaml.safe_load(fh)
-
     if config_path is not None:
         p = Path(config_path)
         if not p.exists():
             raise FileNotFoundError(f"Config file not found: {config_path}")
         with open(p) as fh:
-            overrides = yaml.safe_load(fh) or {}
-        _deep_merge(config, overrides)
+            _deep_merge(config, yaml.safe_load(fh) or {})
         print(f"[config] loaded overrides from {p}", flush=True)
-
-    if config_path is None:
-        _cache = config
+    _cache = config
     return config
 
 

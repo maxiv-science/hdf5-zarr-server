@@ -28,8 +28,8 @@ Built indexes are cached on disk keyed by (path, dataset, size, mtime), so a
 file is walked once per change rather than once per server session.
 ``HDF5_ZARR_INDEX_CACHE`` sets the directory (``off`` disables caching).
 
-Builds run in a small process pool (``HDF5_ZARR_INDEX_WORKERS``, default 4;
-0 builds in-process). Separate processes matter: h5py holds one global lock
+Builds run in a pool of ``_WORKERS`` processes (0 builds in-process, which
+the tests use). Separate processes matter: h5py holds one global lock
 for the whole of a ``chunk_iter`` call, so in-process walks serialise against
 each other *and* against every other h5py call in the server, while separate
 processes walk different subfiles concurrently — which is what you want when
@@ -48,6 +48,14 @@ from typing import Optional
 
 import h5py
 import numpy as np
+
+# chunk_iter (H5Dchunk_iter) is how every chunk is found; the per-chunk lookup
+# that older HDF5 offers scans the index linearly and is unusable on large files.
+if not hasattr(h5py.h5d.DatasetID, "chunk_iter"):
+    raise ImportError(
+        f"hdf5-zarr-serve needs HDF5 >= 1.12.3 (for chunk_iter); this h5py was built "
+        f"with HDF5 {h5py.version.hdf5_version}. h5py >= 3.8 from pip or conda-forge has it."
+    )
 
 # Bump when the on-disk layout changes so stale cache files are ignored.
 _CACHE_VERSION = "1"
@@ -82,18 +90,11 @@ class ChunkIndex:
 
 
 def build(path: str, dset: str) -> ChunkIndex:
-    """Walk the dataset's chunk index once with ``chunk_iter``.
-
-    Raises NotImplementedError when the installed h5py/HDF5 has no
-    ``chunk_iter`` (needs HDF5 >= 1.12.3) so the caller can fall back to
-    per-chunk probes.
-    """
+    """Walk the dataset's chunk index once with ``chunk_iter``."""
     with h5py.File(path, "r") as f:
         ds = f[dset]
         if ds.chunks is None:
             raise ValueError(f"{dset} in {path} is not chunked")
-        if not hasattr(ds.id, "chunk_iter"):
-            raise NotImplementedError("h5py/HDF5 without chunk_iter")
         chunks = ds.chunks
         grid = tuple(-(-s // c) for s, c in zip(ds.shape, chunks))
         coords: list[tuple] = []
@@ -107,10 +108,7 @@ def build(path: str, dset: str) -> ChunkIndex:
             sizes.append(info.size)
             masks.append(info.filter_mask)
 
-        try:
-            ds.id.chunk_iter(_visit)
-        except (AttributeError, NotImplementedError) as exc:
-            raise NotImplementedError(str(exc)) from exc
+        ds.id.chunk_iter(_visit)
 
     offsets = np.full(grid, -1, dtype=np.int64)
     size_arr = np.zeros(grid, dtype=np.uint32)
@@ -183,6 +181,7 @@ def load_or_build(path: str, dset: str) -> tuple[ChunkIndex, float, bool]:
 
 # ── build scheduling ─────────────────────────────────────────────────────────
 
+_WORKERS = 4
 _pool: Optional[ProcessPoolExecutor] = None
 _pool_lock = threading.Lock()
 _ORPHAN_POLL_S = 2.0
@@ -210,24 +209,16 @@ def _init_worker(parent_pid: int) -> None:
 _inline_lock = threading.Lock()
 
 
-def _workers() -> int:
-    try:
-        return max(0, int(os.environ.get("HDF5_ZARR_INDEX_WORKERS", "4")))
-    except ValueError:
-        return 4
-
-
 def _get_pool() -> Optional[ProcessPoolExecutor]:
     global _pool
-    n = _workers()
-    if n == 0:
+    if _WORKERS == 0:
         return None
     with _pool_lock:
         if _pool is None:
             # spawn, not fork: the server process holds open HDF5 handles and
             # threads, neither of which survive a fork safely.
             _pool = ProcessPoolExecutor(
-                n, mp_context=multiprocessing.get_context("spawn"),
+                _WORKERS, mp_context=multiprocessing.get_context("spawn"),
                 initializer=_init_worker, initargs=(os.getpid(),),
             )
         return _pool

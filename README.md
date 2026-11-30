@@ -97,11 +97,14 @@ The viewers themselves are served via jupyter-server-proxy entries registered by
 hdf5-zarr-serve [OPTIONS]          # sources are opened at runtime via POST /open
 
 Options:
-  --host         STR   Bind host (default: 0.0.0.0)
+  --host         STR   Bind host (default: 127.0.0.1, this machine only; use 0.0.0.0
+                       to accept connections from other machines, with a --token)
   --port         INT   TCP port (default: 8000)
   --token        STR   Access token prepended to data-URL paths (also: $ZARR_TOKEN)
   --cors_origins STR   Comma-separated allowed CORS origins (default: *)
-  --config       FILE  YAML config override file
+  --config       FILE  YAML file overriding the HDF5 detection rules (see below)
+  --no-index-prefetch  Don't build every level's chunk index in the background after
+                       a file opens (for slow storage such as a WebDAV mount)
 
 POST /open    {"path": "/abs/scan_recon.h5"}           -> {"handle", "scan_url"}
 POST /update  {"path"|"handle", target_chunk_mb?,      -> {"handle", "scan_url", "warnings"}
@@ -113,6 +116,7 @@ GET   /<token>/abs/scan_recon.h5.ome.zarr/<L>/c/<z>/<y>/<x> -> chunk bytes
 GET   /<token>/abs/volume.zarr/<file>                     -> a file of a Zarr store on disk, with byte ranges
       (a source that isn't open is opened by the first such request)
 GET   /status                                         -> management page (served files, viewers, settings)
+GET   /docs                                           -> interactive API docs (Swagger UI; its JS/CSS come from cdn.jsdelivr.net)
 ```
 
 ## Zarr stores on disk
@@ -166,17 +170,17 @@ The multiscale-snake workflow writes all of them.
 
 ## Configuration (`defaults.yaml`)
 
-The server is driven by a small YAML config. The built-in
-defaults live in [`hdf5_zarr_serve/defaults.yaml`](hdf5_zarr_serve/defaults.yaml).
+A small YAML file holds the rules for finding the volume and its voxel size in
+an HDF5 file. The built-in defaults live in [`hdf5_zarr_serve/defaults.yaml`](hdf5_zarr_serve/defaults.yaml).
 
 - **`hdf5.data_paths`** — HDF5 internal paths tried (in order) to find the 3-D
   volume dataset; falls back to the largest 3-D dataset if none match.
 - **`hdf5.pixel_size_sources`** — where to read the isotropic voxel size
   (dataset/attribute + unit), tried in order; first finite positive value wins.
-- **`server`** — `default_host`, `default_port`, `cors_origins`.
 
-**Override**: pass `--config /path/to/config.yaml`.
-Only the keys you set are overridden everything else falls back to the defaults.
+**Override**: start the server with `--config /path/to/config.yaml`. Only the keys
+you set change; everything else falls back to the defaults. Server options
+(host, port, token, CORS) are command-line flags, not config.
 
 ## License
 

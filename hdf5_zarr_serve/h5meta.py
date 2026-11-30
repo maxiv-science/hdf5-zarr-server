@@ -1,4 +1,4 @@
-"""Shared HDF5 introspection helpers for lazy OME-Zarr serving.
+"""Shared HDF5 introspection helpers for serving HDF5 as OME-Zarr.
 
 Dataset discovery, pixel-size resolution, HDF5-filter -> numcodecs mapping, and
 virtual-dataset (VDS) resolution to physical chunked subfiles.
@@ -248,32 +248,53 @@ def read_display_metadata(h5_path: str) -> tuple[dict, list[str]]:
 
 _BLOSC_CNAMES = ["blosclz", "lz4", "lz4hc", "snappy", "zlib", "zstd"]
 
+# HDF5 filter ids, for naming a pipeline that cannot be served
+_FILTER_NAMES = {
+    1: "deflate", 2: "shuffle", 3: "fletcher32", 4: "szip", 5: "nbit", 6: "scaleoffset",
+    32000: "lzf", 32001: "blosc", 32004: "lz4", 32008: "bitshuffle", 32015: "zstd",
+}
 
-def _hdf5_compressor(ds) -> Optional[dict]:
-    """numcodecs-compatible compressor dict from an h5py dataset's filter pipeline."""
+
+def hdf5_compressor(ds) -> Optional[dict]:
+    """numcodecs config of a dataset's compression: None (uncompressed), blosc, or
+    zlib (HDF5 DEFLATE stores zlib-format streams, not gzip-framed ones).
+
+    Only those, alone, are understood. Any other pipeline raises ValueError: serving
+    it as one of these would give the reader wrong values without an error. That
+    includes h5py's common ``compression="gzip", shuffle=True``, which is the
+    filters shuffle + deflate.
+    """
     props = ds.id.get_create_plist()
-    for i in range(props.get_nfilters()):
-        fid, _flags, cd_values, _name = props.get_filter(i)
+    filters = [props.get_filter(i) for i in range(props.get_nfilters())]
+    if not filters:
+        return None
+    if len(filters) == 1:
+        fid, _flags, cd_values, _name = filters[0]
         if fid == 32001:  # Blosc
             clevel = cd_values[4] if len(cd_values) > 4 else 1
             shuffle = cd_values[5] if len(cd_values) > 5 else 1
             cname_i = cd_values[6] if len(cd_values) > 6 else 1
             cname = _BLOSC_CNAMES[cname_i] if cname_i < len(_BLOSC_CNAMES) else "lz4"
-            return {"id": "blosc", "cname": cname, "clevel": int(clevel), "shuffle": int(shuffle), "blocksize": 0}
-        if fid == 1:  # DEFLATE — HDF5 stores zlib-format streams (not gzip-framed)
+            return {"id": "blosc", "cname": cname, "clevel": int(clevel),
+                    "shuffle": int(shuffle), "blocksize": 0}
+        if fid == 1:
             level = cd_values[0] if cd_values else 4
             return {"id": "zlib", "level": int(level)}
-    return None
+    names = " + ".join(_FILTER_NAMES.get(f[0], f"filter {f[0]}") for f in filters)
+    raise ValueError(
+        f"unsupported HDF5 compression ({names}); only blosc or deflate on its own "
+        "can be served"
+    )
 
 
-def _downscale_factor_from_key(key: str) -> int:
+def downscale_factor_from_key(key: str) -> int:
     """Factor from a dataset key like 'exchange/data_02' -> 2 (0 if none)."""
     m = re.search(r"_(\d+)$", key)
     return int(m.group(1)) if m else 0
 
 
-def _first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
-    """Like ``_physical_sources`` but follows only the first VDS mapping at each
+def first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
+    """Like ``physical_sources`` but follows only the first VDS mapping at each
     layer: one leaf, opening one file per nesting level instead of all of them.
     Enough to read the chunk shape / dtype / codec the subfiles share."""
     with h5py.File(file_path, "r") as hf:
@@ -284,10 +305,10 @@ def _first_physical_source(file_path: str, ds_key: str) -> tuple[int, str, str]:
         child, child_dset = vs.file_name, vs.dset_name
     base = os.path.dirname(os.path.abspath(file_path))
     child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
-    return _first_physical_source(child_path, child_dset)
+    return first_physical_source(child_path, child_dset)
 
 
-def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
+def physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
     """Recurse through (possibly nested) VDS to the physical chunked subfiles.
 
     Returns [(global_z_start, abs_path, dset_name), …], accumulating each VDS
@@ -305,5 +326,5 @@ def _physical_sources(file_path: str, ds_key: str, z_offset: int = 0) -> list:
     out = []
     for zs, child, child_dset in vsmaps:
         child_path = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
-        out.extend(_physical_sources(child_path, child_dset, z_offset + zs))
+        out.extend(physical_sources(child_path, child_dset, z_offset + zs))
     return out

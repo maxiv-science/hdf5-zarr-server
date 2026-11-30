@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=68", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdf5-zarr-serve"
-version = "0.3.0"
+dynamic = ["version"]  # from the git tag, via setuptools-scm
 description = "Serve HDF5 CT reconstruction pyramids as OME-Zarr over HTTP (no data copy), and Zarr stores on disk"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,8 +28,8 @@ dependencies = [
     "starlette>=0.39",  # byte ranges in FileResponse, for serving Zarr stores
     "uvicorn[standard]>=0.27",
     "pyyaml>=6.0",
-    "anyio>=4.13",
-    "numpy>=2.5",
+    "anyio>=4",
+    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
@@ -42,7 +42,6 @@ jupyterhub   = ["jupyter-server-proxy>=4"]
 [project.scripts]
 hdf5-zarr-serve   = "hdf5_zarr_serve.server:main"
 hdf5-zarr-open    = "hdf5_zarr_serve.open_cli:main"
-zarr-session      = "hdf5_zarr_serve.session:main"
 
 # jupyter-server-proxy discovers proxied apps via this entry-point group.
 [project.entry-points.jupyter_serverproxy_servers]
@@ -58,6 +57,8 @@ include = ["hdf5_zarr_serve*"]
 
 [tool.setuptools.package-data]
 hdf5_zarr_serve = ["defaults.yaml", "status_page/*", "status_page/icons/*"]
+
+[tool.setuptools_scm]
 
 [tool.ruff]
 line-length = 100

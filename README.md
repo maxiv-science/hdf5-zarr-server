@@ -84,7 +84,8 @@ The store is Zarr v3 only, so viewers need Zarr v3 / OME-Zarr 0.5 support
 (`*_recon.h5`) and pick a viewer (Volume Explorer, Neuroglancer) — see the
 [Jupyterlab extension](https://gitlab.maxiv.lu.se/danwhi/hdf5-zarr-viewer-jupyterlab).
 The viewers themselves are served via jupyter-server-proxy entries registered by this package 
-(install `volume-explorer-serve` for the volume-explorer app; see `hdf5_zarr_serve/jupyter_proxy.py`).
+(the built [volume-explorer](https://github.com/qim-center/volume-explorer) app is found via
+`$VOLUME_EXPLORER_DIST`; see `hdf5_zarr_serve/jupyter_proxy.py`).
 
 ---
 
